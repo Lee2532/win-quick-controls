@@ -769,6 +769,17 @@ static class Program
 {
     static string Dir { get { return Path.GetDirectoryName(Application.ExecutablePath); } }
 
+    static void Log(string message)
+    {
+        try
+        {
+            string path = Path.Combine(Dir, "app.log");
+            if (File.Exists(path) && new FileInfo(path).Length > 200 * 1024) File.Delete(path);
+            File.AppendAllText(path, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  " + message + Environment.NewLine);
+        }
+        catch { }
+    }
+
     static Icon MakeIcon()
     {
         using (Bitmap bmp = new Bitmap(32, 32))
@@ -836,6 +847,15 @@ static class Program
         using (Mutex mx = new Mutex(true, "WinQuickControls_SingleInstance", out first))
         {
             if (!first) return 0;
+
+            // Keep a small record of starts and exits, so that an unexplained disappearance can be
+            // told apart: a start with no matching exit line means the process was killed from outside.
+            Log("started (pid " + System.Diagnostics.Process.GetCurrentProcess().Id + ")");
+            Application.ApplicationExit += delegate { Log("exited normally"); };
+            Application.ThreadException += delegate(object s, ThreadExceptionEventArgs e) { Log("error (kept running): " + e.Exception); };
+            AppDomain.CurrentDomain.UnhandledException += delegate(object s, UnhandledExceptionEventArgs e) { Log("fatal error: " + e.ExceptionObject); };
+            Microsoft.Win32.SystemEvents.SessionEnding += delegate(object s, Microsoft.Win32.SessionEndingEventArgs e) { Log("Windows session ending (" + e.Reason + ")"); };
+
             Application.EnableVisualStyles();
             Osd osd = new Osd();
             BrightnessPanel panel = new BrightnessPanel();

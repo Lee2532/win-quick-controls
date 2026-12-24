@@ -23,5 +23,7 @@ if ($NoAutoStart) {
     Set-ItemProperty $runKey -Name 'WinQuickControls' -Value "`"$exe`""
 }
 
-Start-Process $exe
+# Start it through Explorer rather than directly, so it is not a child of this console.
+# A terminal, IDE or automation tool that ends its whole process tree on exit would otherwise take the app with it.
+Start-Process explorer.exe -ArgumentList "`"$exe`""
 Write-Host "Installed to $dir and started. Look for the sun icon in the notification area."
