@@ -126,3 +126,7 @@ powershell -ExecutionPolicy Bypass -File .\uninstall.ps1
 | `build.ps1` | 빌드 |
 | `install.ps1` | 빌드 + 설치 + 자동 실행 등록 + 실행 |
 | `uninstall.ps1` | 제거 |
+
+## 라이선스
+
+[MIT](LICENSE)
