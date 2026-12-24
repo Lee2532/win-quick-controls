@@ -1,0 +1,757 @@
+// win-quick-controls: monitor brightness (DDC/CI) and sound output switching from hotkeys, a tray icon and a small panel.
+//   Ctrl+Alt+Up / Down       : all monitors +10 / -10
+//   Ctrl+Alt+Shift+Up / Down : only the monitor the mouse pointer is on
+//   Ctrl+Alt+B or tray icon  : open the panel (brightness sliders, sound output choice)
+//   Ctrl+Alt+S               : switch the default sound output to the next device
+// Command line (no UI, runs once and exits):
+//   WinQuickControls.exe --up | --down | --get | --set <0-100> | --set <a,b,...>
+//   WinQuickControls.exe --audio-list | --audio-next | --audio-set <device id>
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.IO;
+using System.Management;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Windows.Forms;
+
+class Mon { public IntPtr H; public int Value; public int Min; public int Max; }
+
+static class Ddc
+{
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct PM { public IntPtr h; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string desc; }
+    delegate bool EnumProc(IntPtr h, IntPtr dc, IntPtr r, IntPtr d);
+
+    [DllImport("user32.dll")] static extern bool EnumDisplayMonitors(IntPtr dc, IntPtr clip, EnumProc cb, IntPtr d);
+    [DllImport("user32.dll")] static extern IntPtr MonitorFromPoint(Point pt, uint flags);
+    [DllImport("dxva2.dll")] static extern bool GetNumberOfPhysicalMonitorsFromHMONITOR(IntPtr h, out uint n);
+    [DllImport("dxva2.dll")] static extern bool GetPhysicalMonitorsFromHMONITOR(IntPtr h, uint n, [Out] PM[] a);
+    [DllImport("dxva2.dll")] static extern bool GetMonitorBrightness(IntPtr h, out uint min, out uint cur, out uint max);
+    [DllImport("dxva2.dll")] static extern bool SetMonitorBrightness(IntPtr h, uint v);
+    [DllImport("dxva2.dll")] static extern bool DestroyPhysicalMonitors(uint n, PM[] a);
+
+    // The display the given screen point is on (nearest one if the point is off-screen).
+    public static IntPtr MonitorAt(Point pt) { return MonitorFromPoint(pt, 2); }
+
+    // Applies change(current) to every monitor that answers DDC/CI, or only to the display
+    // `only` when it is not IntPtr.Zero; returns the resulting state of each monitor touched.
+    public static List<Mon> Apply(Func<int, int> change, IntPtr only)
+    {
+        List<Mon> result = new List<Mon>();
+        EnumProc cb = delegate(IntPtr h, IntPtr dc, IntPtr r, IntPtr d)
+        {
+            if (only != IntPtr.Zero && h != only) return true;
+            uint n;
+            if (!GetNumberOfPhysicalMonitorsFromHMONITOR(h, out n) || n == 0) return true;
+            PM[] a = new PM[n];
+            if (!GetPhysicalMonitorsFromHMONITOR(h, n, a)) return true;
+            foreach (PM m in a)
+            {
+                uint mi = 0, cur = 0, ma = 0;
+                bool ok = false;
+                // DDC/CI is slow and sometimes drops a request right after a previous one; retry briefly.
+                for (int attempt = 0; attempt < 5 && !ok; attempt++)
+                {
+                    ok = GetMonitorBrightness(m.h, out mi, out cur, out ma);
+                    if (!ok) Thread.Sleep(80);
+                }
+                if (!ok) continue;
+                int target = change((int)cur);
+                if (target < (int)mi) target = (int)mi;
+                if (target > (int)ma) target = (int)ma;
+                if (target != (int)cur) SetMonitorBrightness(m.h, (uint)target);
+                Mon mon = new Mon();
+                mon.H = h; mon.Value = target; mon.Min = (int)mi; mon.Max = (int)ma;
+                result.Add(mon);
+            }
+            DestroyPhysicalMonitors(n, a);
+            return true;
+        };
+        EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, cb, IntPtr.Zero);
+        return result;
+    }
+
+    public static string Format(List<Mon> mons)
+    {
+        return string.Join(" / ", mons.ConvertAll(delegate(Mon m) { return m.Value + "%"; }).ToArray());
+    }
+}
+
+// Looks up the model name of the monitor attached to a screen (e.g. "DELL U2414H").
+static class MonitorNames
+{
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct DISPLAY_DEVICE
+    {
+        public int cb;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string DeviceName;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceString;
+        public int StateFlags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceID;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceKey;
+    }
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern bool EnumDisplayDevices(string device, uint index, ref DISPLAY_DEVICE dd, uint flags);
+
+    static readonly Dictionary<string, string> cache = new Dictionary<string, string>();
+
+    public static string For(Screen s)
+    {
+        string name;
+        if (cache.TryGetValue(s.DeviceName, out name)) return name;
+        name = Lookup(s);
+        cache[s.DeviceName] = name;
+        return name;
+    }
+
+    static string Lookup(Screen s)
+    {
+        try
+        {
+            DISPLAY_DEVICE dd = new DISPLAY_DEVICE();
+            dd.cb = Marshal.SizeOf(typeof(DISPLAY_DEVICE));
+            if (!EnumDisplayDevices(s.DeviceName, 0, ref dd, 1)) return null;
+            // dd.DeviceID looks like \\?\DISPLAY#GSM5B7F#5&2c9b5d6&0&UID4352#{guid};
+            // the matching WMI instance is DISPLAY\GSM5B7F\5&2c9b5d6&0&UID4352_0.
+            string[] p = dd.DeviceID.Split('#');
+            if (p.Length < 3) return null;
+            string key = (p[1] + "\\" + p[2]).ToUpperInvariant();
+            using (ManagementObjectSearcher q = new ManagementObjectSearcher(@"root\wmi", "SELECT InstanceName, UserFriendlyName FROM WmiMonitorID"))
+            {
+                foreach (ManagementObject o in q.Get())
+                {
+                    string inst = ((string)o["InstanceName"]).ToUpperInvariant();
+                    if (!inst.Contains(key)) continue;
+                    ushort[] raw = (ushort[])o["UserFriendlyName"];
+                    if (raw == null) return null;
+                    string text = "";
+                    foreach (ushort c in raw) { if (c == 0) break; text += (char)c; }
+                    return text.Trim().Length == 0 ? null : text.Trim();
+                }
+            }
+        }
+        catch { }
+        return null;
+    }
+}
+
+class AudioDev { public string Id; public string Name; public bool IsDefault; }
+
+// Lists the active sound output devices and switches the Windows default between them.
+static class Audio
+{
+    [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")] class MMDeviceEnumeratorCom { }
+    [ComImport, Guid("870af99c-171d-4f9e-af0d-e63df40c2bc9")] class PolicyConfigClient { }
+
+    [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IMMDeviceEnumerator
+    {
+        [PreserveSig] int EnumAudioEndpoints(int dataFlow, int stateMask, out IMMDeviceCollection devices);
+        [PreserveSig] int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice device);
+    }
+
+    [ComImport, Guid("0BD7A1BE-7A1A-44DB-8397-CC5392387B5E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IMMDeviceCollection
+    {
+        [PreserveSig] int GetCount(out int count);
+        [PreserveSig] int Item(int index, out IMMDevice device);
+    }
+
+    [ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IMMDevice
+    {
+        [PreserveSig] int Activate(ref Guid iid, int clsCtx, IntPtr activationParams, [MarshalAs(UnmanagedType.IUnknown)] out object iface);
+        [PreserveSig] int OpenPropertyStore(int access, out IPropertyStore props);
+        [PreserveSig] int GetId([MarshalAs(UnmanagedType.LPWStr)] out string id);
+        [PreserveSig] int GetState(out int state);
+    }
+
+    [ComImport, Guid("886d8eeb-8cf2-4446-8d02-cdba1dbdcf99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IPropertyStore
+    {
+        [PreserveSig] int GetCount(out int count);
+        [PreserveSig] int GetAt(int index, out PROPERTYKEY key);
+        [PreserveSig] int GetValue(ref PROPERTYKEY key, out PROPVARIANT value);
+    }
+
+    // Undocumented but long-stable interface the Windows sound settings use themselves.
+    // Only SetDefaultEndpoint is called; the ten methods before it are placeholders that keep its slot.
+    [ComImport, Guid("f8679f50-850a-41cf-9c72-430f290290c8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IPolicyConfig
+    {
+        [PreserveSig] int GetMixFormat();
+        [PreserveSig] int GetDeviceFormat();
+        [PreserveSig] int ResetDeviceFormat();
+        [PreserveSig] int SetDeviceFormat();
+        [PreserveSig] int GetProcessingPeriod();
+        [PreserveSig] int SetProcessingPeriod();
+        [PreserveSig] int GetShareMode();
+        [PreserveSig] int SetShareMode();
+        [PreserveSig] int GetPropertyValue();
+        [PreserveSig] int SetPropertyValue();
+        [PreserveSig] int SetDefaultEndpoint([MarshalAs(UnmanagedType.LPWStr)] string deviceId, int role);
+    }
+
+    [StructLayout(LayoutKind.Sequential)] struct PROPERTYKEY { public Guid fmtid; public int pid; }
+    [StructLayout(LayoutKind.Explicit, Size = 24)] struct PROPVARIANT { [FieldOffset(0)] public short vt; [FieldOffset(8)] public IntPtr ptr; }
+    [DllImport("ole32.dll")] static extern int PropVariantClear(ref PROPVARIANT pv);
+
+    const int eRender = 0, DEVICE_STATE_ACTIVE = 1;
+
+    public static List<AudioDev> List()
+    {
+        List<AudioDev> list = new List<AudioDev>();
+        IMMDeviceEnumerator en = (IMMDeviceEnumerator)new MMDeviceEnumeratorCom();
+        try
+        {
+            string defaultId = null;
+            IMMDevice def;
+            if (en.GetDefaultAudioEndpoint(eRender, 0, out def) == 0 && def != null)
+            {
+                def.GetId(out defaultId);
+                Marshal.ReleaseComObject(def);
+            }
+            IMMDeviceCollection col;
+            if (en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, out col) != 0 || col == null) return list;
+            int count;
+            col.GetCount(out count);
+            for (int i = 0; i < count; i++)
+            {
+                IMMDevice dev;
+                if (col.Item(i, out dev) != 0 || dev == null) continue;
+                AudioDev a = new AudioDev();
+                dev.GetId(out a.Id);
+                a.Name = FriendlyName(dev);
+                if (a.Name == null) a.Name = "출력 장치 " + (i + 1);
+                a.IsDefault = a.Id == defaultId;
+                list.Add(a);
+                Marshal.ReleaseComObject(dev);
+            }
+            Marshal.ReleaseComObject(col);
+        }
+        finally { Marshal.ReleaseComObject(en); }
+        return list;
+    }
+
+    static string FriendlyName(IMMDevice dev)
+    {
+        IPropertyStore store;
+        if (dev.OpenPropertyStore(0, out store) != 0 || store == null) return null;
+        try
+        {
+            PROPERTYKEY key = new PROPERTYKEY();
+            key.fmtid = new Guid("a45c254e-df1c-4efd-8020-67d146a850e0"); // PKEY_Device_FriendlyName
+            key.pid = 14;
+            PROPVARIANT pv;
+            if (store.GetValue(ref key, out pv) != 0) return null;
+            string s = pv.vt == 31 ? Marshal.PtrToStringUni(pv.ptr) : null; // VT_LPWSTR
+            PropVariantClear(ref pv);
+            return s;
+        }
+        finally { Marshal.ReleaseComObject(store); }
+    }
+
+    // Makes the device the default for all three roles (system sounds, media, calls).
+    public static bool SetDefault(string id)
+    {
+        IPolicyConfig pc = (IPolicyConfig)new PolicyConfigClient();
+        try
+        {
+            bool ok = true;
+            for (int role = 0; role < 3; role++) ok &= pc.SetDefaultEndpoint(id, role) == 0;
+            return ok;
+        }
+        finally { Marshal.ReleaseComObject(pc); }
+    }
+
+    // Switches to the device after the current default and returns it (null if there is nothing to switch to).
+    public static AudioDev Next()
+    {
+        List<AudioDev> list = List();
+        if (list.Count == 0) return null;
+        int cur = list.FindIndex(delegate(AudioDev a) { return a.IsDefault; });
+        AudioDev next = list[(cur + 1) % list.Count];
+        if (list.Count > 1) SetDefault(next.Id);
+        return next;
+    }
+}
+
+// Small on-screen readout shown after a hotkey; also owns the global hotkeys.
+class Osd : Form
+{
+    const int WM_HOTKEY = 0x0312;
+    const int ID_UP = 1, ID_DOWN = 2, ID_ONE_UP = 3, ID_ONE_DOWN = 4, ID_PANEL = 5, ID_AUDIO = 6;
+    const int STEP = 10;
+
+    [DllImport("user32.dll", SetLastError = true)] static extern bool RegisterHotKey(IntPtr hWnd, int id, uint mods, uint vk);
+    [DllImport("user32.dll")] static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+
+    readonly Label label = new Label();
+    readonly System.Windows.Forms.Timer hideTimer = new System.Windows.Forms.Timer();
+    public string RegisterError;
+    public BrightnessPanel Panel;
+
+    public Osd()
+    {
+        FormBorderStyle = FormBorderStyle.None;
+        ShowInTaskbar = false;
+        StartPosition = FormStartPosition.Manual;
+        Size = new Size(260, 64);
+        BackColor = Color.FromArgb(32, 32, 32);
+        Opacity = 0.9;
+        label.Dock = DockStyle.Fill;
+        label.ForeColor = Color.White;
+        label.Font = new Font("Segoe UI", 16f);
+        label.TextAlign = ContentAlignment.MiddleCenter;
+        Controls.Add(label);
+        hideTimer.Interval = 1200;
+        hideTimer.Tick += delegate { hideTimer.Stop(); Hide(); };
+
+        IntPtr h = Handle; // force handle creation so hotkeys work while hidden
+        const uint MOD_ALT = 1, MOD_CONTROL = 2, MOD_SHIFT = 4;
+        Reg(h, ID_UP, MOD_CONTROL | MOD_ALT, Keys.Up, "Ctrl+Alt+Up");
+        Reg(h, ID_DOWN, MOD_CONTROL | MOD_ALT, Keys.Down, "Ctrl+Alt+Down");
+        Reg(h, ID_ONE_UP, MOD_CONTROL | MOD_ALT | MOD_SHIFT, Keys.Up, "Ctrl+Alt+Shift+Up");
+        Reg(h, ID_ONE_DOWN, MOD_CONTROL | MOD_ALT | MOD_SHIFT, Keys.Down, "Ctrl+Alt+Shift+Down");
+        Reg(h, ID_PANEL, MOD_CONTROL | MOD_ALT, Keys.B, "Ctrl+Alt+B");
+        Reg(h, ID_AUDIO, MOD_CONTROL | MOD_ALT, Keys.S, "Ctrl+Alt+S");
+    }
+
+    void Reg(IntPtr h, int id, uint mods, Keys key, string name)
+    {
+        if (!RegisterHotKey(h, id, mods, (uint)key)) RegisterError = (RegisterError == null ? "" : RegisterError + ", ") + name;
+    }
+
+    protected override bool ShowWithoutActivation { get { return true; } }
+
+    protected override CreateParams CreateParams
+    {
+        get
+        {
+            CreateParams cp = base.CreateParams;
+            cp.ExStyle |= 0x08000000 | 0x00000080 | 0x00000008; // NOACTIVATE | TOOLWINDOW | TOPMOST
+            return cp;
+        }
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == WM_HOTKEY)
+        {
+            int id = m.WParam.ToInt32();
+            if (id == ID_PANEL)
+            {
+                if (Panel != null) Panel.Toggle();
+            }
+            else if (id == ID_AUDIO)
+            {
+                string text;
+                try
+                {
+                    AudioDev dev = Audio.Next();
+                    text = dev == null ? "소리 출력 장치 없음" : "소리  " + dev.Name;
+                }
+                catch (Exception ex) { text = "소리 전환 실패: " + ex.Message; }
+                if (Panel != null && Panel.Visible) Panel.Reload();
+                ShowText(text, Screen.FromPoint(Cursor.Position));
+            }
+            else
+            {
+                int delta = (id == ID_UP || id == ID_ONE_UP) ? STEP : -STEP;
+                // The Shift variants change only the monitor the mouse pointer is on.
+                bool single = id == ID_ONE_UP || id == ID_ONE_DOWN;
+                Point cursor = Cursor.Position;
+                List<Mon> values = Ddc.Apply(delegate(int cur) { return cur + delta; }, single ? Ddc.MonitorAt(cursor) : IntPtr.Zero);
+                if (Panel != null && Panel.Visible) Panel.Reload();
+                else ShowText(values.Count == 0 ? "밝기 조절 불가" : "밝기  " + Ddc.Format(values), single ? Screen.FromPoint(cursor) : Screen.PrimaryScreen);
+            }
+        }
+        base.WndProc(ref m);
+    }
+
+    void ShowText(string text, Screen screen)
+    {
+        label.Text = text;
+        // Device names can be long; grow the readout to fit.
+        Width = Math.Max(260, TextRenderer.MeasureText(text, label.Font).Width + 48);
+        Rectangle wa = screen.WorkingArea;
+        Location = new Point(wa.Left + (wa.Width - Width) / 2, wa.Bottom - Height - 80);
+        if (!Visible) Show();
+        hideTimer.Stop();
+        hideTimer.Start();
+    }
+
+    protected override void OnFormClosed(FormClosedEventArgs e)
+    {
+        for (int id = ID_UP; id <= ID_AUDIO; id++) UnregisterHotKey(Handle, id);
+        base.OnFormClosed(e);
+    }
+}
+
+// Popup with one slider per monitor (plus one for all of them); closes when it loses focus.
+class BrightnessPanel : Form
+{
+    class Row { public IntPtr H; public TrackBar Bar; public Label Val; }
+
+    readonly List<Row> rows = new List<Row>();
+    readonly Dictionary<IntPtr, int> pending = new Dictionary<IntPtr, int>();
+    readonly System.Windows.Forms.Timer debounce = new System.Windows.Forms.Timer();
+    readonly System.Windows.Forms.Timer outsideClick = new System.Windows.Forms.Timer();
+    TrackBar allBar;
+    Label allVal;
+    bool loading;
+    DateTime hiddenAt = DateTime.MinValue;
+
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, IntPtr pid);
+    [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")] static extern bool AttachThreadInput(uint from, uint to, bool attach);
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vk);
+
+    // Windows refuses to give focus to a window opened from a global hotkey unless the calling
+    // thread shares input state with the current foreground window, so attach for the switch.
+    void ForceActivate()
+    {
+        uint me = GetCurrentThreadId();
+        uint other = GetWindowThreadProcessId(GetForegroundWindow(), IntPtr.Zero);
+        bool attach = other != 0 && other != me;
+        if (attach) AttachThreadInput(me, other, true);
+        SetForegroundWindow(Handle);
+        if (attach) AttachThreadInput(me, other, false);
+        Activate();
+    }
+
+    void Dismiss()
+    {
+        outsideClick.Stop();
+        Flush();
+        hiddenAt = DateTime.Now;
+        Hide();
+    }
+
+    public BrightnessPanel()
+    {
+        // Safety net for when the panel never got focus (so Deactivate never fires):
+        // close it on any mouse press outside its bounds.
+        outsideClick.Interval = 100;
+        outsideClick.Tick += delegate
+        {
+            if (!Visible) { outsideClick.Stop(); return; }
+            bool pressed = (GetAsyncKeyState(0x01) & 0x8000) != 0 || (GetAsyncKeyState(0x02) & 0x8000) != 0;
+            if (pressed && !Bounds.Contains(Cursor.Position)) Dismiss();
+        };
+        FormBorderStyle = FormBorderStyle.None;
+        ShowInTaskbar = false;
+        TopMost = true;
+        StartPosition = FormStartPosition.Manual;
+        BackColor = Color.White;
+        Font = new Font("Malgun Gothic", 9f);
+        KeyPreview = true;
+        Width = 340;
+        // Sliders fire many changes while dragging and DDC/CI is slow, so send only the latest value.
+        debounce.Interval = 150;
+        debounce.Tick += delegate { Flush(); };
+    }
+
+    public void Toggle()
+    {
+        if (Visible) { Dismiss(); return; }
+        // A click on the tray icon first deactivates (hides) the panel; don't reopen it on that same click.
+        if ((DateTime.Now - hiddenAt).TotalMilliseconds < 300) return;
+        Reload();
+        Rectangle wa = Screen.FromPoint(Cursor.Position).WorkingArea;
+        Location = new Point(wa.Right - Width - 12, wa.Bottom - Height - 12);
+        Show();
+        ForceActivate();
+        outsideClick.Start();
+        if (allBar != null) allBar.Select();
+        else if (rows.Count > 0) rows[0].Bar.Select();
+    }
+
+    public void Reload()
+    {
+        loading = true;
+        while (Controls.Count > 0) Controls[0].Dispose();
+        rows.Clear();
+        allBar = null;
+        allVal = null;
+
+        int y = 12;
+        Label title = new Label();
+        title.Text = "모니터 밝기";
+        title.Font = new Font(Font, FontStyle.Bold);
+        title.AutoSize = true;
+        title.Location = new Point(14, y);
+        Controls.Add(title);
+        y += 30;
+
+        // One entry per display; mirrored displays share a handle and are moved together.
+        List<Mon> mons = new List<Mon>();
+        foreach (Mon m in Ddc.Apply(delegate(int c) { return c; }, IntPtr.Zero))
+        {
+            IntPtr mh = m.H;
+            if (!mons.Exists(delegate(Mon x) { return x.H == mh; })) mons.Add(m);
+        }
+
+        if (mons.Count == 0)
+        {
+            Label none = new Label();
+            none.Text = "밝기를 조절할 수 있는 모니터가 없습니다.";
+            none.AutoSize = true;
+            none.Location = new Point(14, y);
+            Controls.Add(none);
+            y += 30;
+        }
+        else
+        {
+            if (mons.Count > 1)
+            {
+                int sum = 0;
+                foreach (Mon m in mons) sum += m.Value;
+                AddRow("모두", sum / mons.Count, 0, 100, out allBar, out allVal, ref y);
+                allBar.ValueChanged += delegate { OnAllChanged(); };
+            }
+            int index = 1;
+            foreach (Mon m in mons)
+            {
+                Screen screen = ScreenOf(m.H);
+                string name = screen == null ? null : MonitorNames.For(screen);
+                string text = name != null ? name : "모니터 " + index;
+                if (screen != null) text += "  (" + screen.Bounds.Width + "×" + screen.Bounds.Height + (screen.Primary ? ", 주 모니터" : "") + ")";
+                Row row = new Row();
+                row.H = m.H;
+                AddRow(text, m.Value, m.Min, m.Max, out row.Bar, out row.Val, ref y);
+                Row captured = row;
+                row.Bar.ValueChanged += delegate { OnRowChanged(captured); };
+                rows.Add(row);
+                index++;
+            }
+        }
+        // Sound output: one radio button per active device, the current default checked.
+        List<AudioDev> outputs;
+        try { outputs = Audio.List(); } catch { outputs = new List<AudioDev>(); }
+        if (outputs.Count > 0)
+        {
+            y += 6;
+            Label audioTitle = new Label();
+            audioTitle.Text = "소리 출력";
+            audioTitle.Font = new Font(Font, FontStyle.Bold);
+            audioTitle.AutoSize = true;
+            audioTitle.Location = new Point(14, y);
+            Controls.Add(audioTitle);
+            y += 28;
+            foreach (AudioDev dev in outputs)
+            {
+                RadioButton rb = new RadioButton();
+                rb.Text = dev.Name;
+                rb.AutoSize = false;
+                rb.AutoEllipsis = true;
+                rb.Location = new Point(16, y);
+                rb.Size = new Size(310, 24);
+                rb.Checked = dev.IsDefault;
+                string deviceId = dev.Id;
+                rb.CheckedChanged += delegate
+                {
+                    if (loading || !rb.Checked) return;
+                    try { Audio.SetDefault(deviceId); } catch { }
+                };
+                Controls.Add(rb);
+                y += 26;
+            }
+        }
+        Height = y + 8;
+        loading = false;
+        Invalidate();
+    }
+
+    void AddRow(string text, int value, int min, int max, out TrackBar bar, out Label val, ref int y)
+    {
+        Label name = new Label();
+        name.Text = text;
+        name.AutoSize = true;
+        name.Location = new Point(14, y);
+        Controls.Add(name);
+        y += 20;
+
+        bar = new TrackBar();
+        bar.AutoSize = false;
+        bar.TickStyle = TickStyle.None;
+        bar.Minimum = min;
+        bar.Maximum = max;
+        bar.SmallChange = 5;
+        bar.LargeChange = 10;
+        bar.Value = Math.Max(min, Math.Min(max, value));
+        bar.Location = new Point(8, y);
+        bar.Size = new Size(270, 30);
+        Controls.Add(bar);
+
+        val = new Label();
+        val.Text = bar.Value + "%";
+        val.TextAlign = ContentAlignment.MiddleRight;
+        val.Location = new Point(280, y + 2);
+        val.Size = new Size(46, 22);
+        Controls.Add(val);
+        y += 40;
+    }
+
+    void OnRowChanged(Row row)
+    {
+        row.Val.Text = row.Bar.Value + "%";
+        if (loading) return;
+        pending[row.H] = row.Bar.Value;
+        debounce.Stop();
+        debounce.Start();
+    }
+
+    void OnAllChanged()
+    {
+        allVal.Text = allBar.Value + "%";
+        if (loading) return;
+        loading = true;
+        foreach (Row row in rows)
+        {
+            row.Bar.Value = Math.Max(row.Bar.Minimum, Math.Min(row.Bar.Maximum, allBar.Value));
+            pending[row.H] = row.Bar.Value;
+        }
+        loading = false;
+        debounce.Stop();
+        debounce.Start();
+    }
+
+    void Flush()
+    {
+        debounce.Stop();
+        if (pending.Count == 0) return;
+        List<KeyValuePair<IntPtr, int>> todo = new List<KeyValuePair<IntPtr, int>>(pending);
+        pending.Clear();
+        foreach (KeyValuePair<IntPtr, int> kv in todo)
+        {
+            int v = kv.Value;
+            Ddc.Apply(delegate(int c) { return v; }, kv.Key);
+        }
+    }
+
+    static Screen ScreenOf(IntPtr h)
+    {
+        foreach (Screen s in Screen.AllScreens)
+        {
+            Point center = new Point(s.Bounds.Left + s.Bounds.Width / 2, s.Bounds.Top + s.Bounds.Height / 2);
+            if (Ddc.MonitorAt(center) == h) return s;
+        }
+        return null;
+    }
+
+    protected override void OnDeactivate(EventArgs e)
+    {
+        base.OnDeactivate(e);
+        if (Visible) Dismiss();
+    }
+
+    protected override void OnKeyDown(KeyEventArgs e)
+    {
+        if (e.KeyCode == Keys.Escape) Dismiss();
+        base.OnKeyDown(e);
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        base.OnPaint(e);
+        using (Pen pen = new Pen(Color.FromArgb(160, 160, 160)))
+            e.Graphics.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
+    }
+}
+
+static class Program
+{
+    static string Dir { get { return Path.GetDirectoryName(Application.ExecutablePath); } }
+
+    static Icon MakeIcon()
+    {
+        using (Bitmap bmp = new Bitmap(32, 32))
+        {
+            using (Graphics g = Graphics.FromImage(bmp))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.Clear(Color.Transparent);
+                using (Pen ray = new Pen(Color.White, 3f))
+                {
+                    ray.StartCap = LineCap.Round;
+                    ray.EndCap = LineCap.Round;
+                    for (int i = 0; i < 8; i++)
+                    {
+                        double a = i * Math.PI / 4;
+                        g.DrawLine(ray, 16 + (float)(Math.Cos(a) * 11), 16 + (float)(Math.Sin(a) * 11), 16 + (float)(Math.Cos(a) * 14.5), 16 + (float)(Math.Sin(a) * 14.5));
+                    }
+                }
+                using (Brush sun = new SolidBrush(Color.FromArgb(255, 200, 40))) g.FillEllipse(sun, 8, 8, 16, 16);
+                using (Pen edge = new Pen(Color.White, 1.5f)) g.DrawEllipse(edge, 8, 8, 16, 16);
+            }
+            return Icon.FromHandle(bmp.GetHicon());
+        }
+    }
+
+    [STAThread]
+    static int Main(string[] args)
+    {
+        if (args.Length > 0)
+        {
+            List<Mon> r;
+            if (args[0].StartsWith("--audio"))
+            {
+                // --audio-list | --audio-next | --audio-set <device id>
+                if (args[0] == "--audio-next") Audio.Next();
+                else if (args[0] == "--audio-set" && args.Length > 1) Audio.SetDefault(args[1]);
+                else if (args[0] != "--audio-list") return 2;
+                List<string> lines = new List<string>();
+                foreach (AudioDev a in Audio.List()) lines.Add((a.IsDefault ? "* " : "  ") + a.Name + " | " + a.Id);
+                File.WriteAllLines(Path.Combine(Dir, "last.txt"), lines.ToArray());
+                return 0;
+            }
+            if (args[0] == "--up") r = Ddc.Apply(delegate(int c) { return c + 10; }, IntPtr.Zero);
+            else if (args[0] == "--down") r = Ddc.Apply(delegate(int c) { return c - 10; }, IntPtr.Zero);
+            else if (args[0] == "--get") r = Ddc.Apply(delegate(int c) { return c; }, IntPtr.Zero);
+            else if (args[0] == "--set" && args.Length > 1)
+            {
+                // "--set 50" sets every monitor; "--set 40,50" sets them one by one in enumeration order.
+                string[] parts = args[1].Split(',');
+                int i = 0;
+                r = Ddc.Apply(delegate(int c) { int v = int.Parse(parts[Math.Min(i, parts.Length - 1)]); i++; return v; }, IntPtr.Zero);
+            }
+            else return 2;
+            File.WriteAllText(Path.Combine(Dir, "last.txt"), string.Join(",", r.ConvertAll(delegate(Mon m) { return m.Value.ToString(); }).ToArray()));
+            return r.Count > 0 ? 0 : 1;
+        }
+
+        bool first;
+        using (Mutex mx = new Mutex(true, "WinQuickControls_SingleInstance", out first))
+        {
+            if (!first) return 0;
+            Application.EnableVisualStyles();
+            Osd osd = new Osd();
+            BrightnessPanel panel = new BrightnessPanel();
+            osd.Panel = panel;
+
+            string log = Path.Combine(Dir, "error.log");
+            if (osd.RegisterError != null) File.WriteAllText(log, DateTime.Now + " hotkey registration failed: " + osd.RegisterError);
+            else if (File.Exists(log)) File.Delete(log);
+
+            NotifyIcon tray = new NotifyIcon();
+            tray.Icon = MakeIcon();
+            tray.Text = "밝기 · 소리 출력 (Ctrl+Alt+B)";
+            ContextMenuStrip menu = new ContextMenuStrip();
+            menu.Items.Add("밝기 · 소리 출력 열기", null, delegate { panel.Toggle(); });
+            menu.Items.Add("종료", null, delegate { Application.Exit(); });
+            tray.ContextMenuStrip = menu;
+            tray.MouseClick += delegate(object s, MouseEventArgs e) { if (e.Button == MouseButtons.Left) panel.Toggle(); };
+            tray.Visible = true;
+
+            Application.Run();
+            tray.Visible = false;
+            tray.Dispose();
+        }
+        return 0;
+    }
+}
