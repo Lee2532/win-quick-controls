@@ -5,7 +5,7 @@
 //   Ctrl+Alt+S               : switch the default sound output to the next device
 // Command line (no UI, runs once and exits):
 //   WinQuickControls.exe --up | --down | --get | --set <0-100> | --set <a,b,...>
-//   WinQuickControls.exe --audio-list | --audio-next | --audio-set <device id>
+//   WinQuickControls.exe --audio-list | --audio-next | --audio-set <device id> | --audio-volume [0-100]
 using System;
 using System.Collections.Generic;
 using System.Drawing;
@@ -194,6 +194,19 @@ static class Audio
         [PreserveSig] int SetDefaultEndpoint([MarshalAs(UnmanagedType.LPWStr)] string deviceId, int role);
     }
 
+    // Only the master-volume scalar methods are called; the earlier ones keep their slots.
+    [ComImport, Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IAudioEndpointVolume
+    {
+        [PreserveSig] int RegisterControlChangeNotify(IntPtr notify);
+        [PreserveSig] int UnregisterControlChangeNotify(IntPtr notify);
+        [PreserveSig] int GetChannelCount(out int count);
+        [PreserveSig] int SetMasterVolumeLevel(float db, ref Guid context);
+        [PreserveSig] int SetMasterVolumeLevelScalar(float level, ref Guid context);
+        [PreserveSig] int GetMasterVolumeLevel(out float db);
+        [PreserveSig] int GetMasterVolumeLevelScalar(out float level);
+    }
+
     [StructLayout(LayoutKind.Sequential)] struct PROPERTYKEY { public Guid fmtid; public int pid; }
     [StructLayout(LayoutKind.Explicit, Size = 24)] struct PROPVARIANT { [FieldOffset(0)] public short vt; [FieldOffset(8)] public IntPtr ptr; }
     [DllImport("ole32.dll")] static extern int PropVariantClear(ref PROPVARIANT pv);
@@ -264,6 +277,50 @@ static class Audio
             return ok;
         }
         finally { Marshal.ReleaseComObject(pc); }
+    }
+
+    static IAudioEndpointVolume DefaultVolume()
+    {
+        IMMDeviceEnumerator en = (IMMDeviceEnumerator)new MMDeviceEnumeratorCom();
+        try
+        {
+            IMMDevice dev;
+            if (en.GetDefaultAudioEndpoint(eRender, 0, out dev) != 0 || dev == null) return null;
+            try
+            {
+                Guid iid = typeof(IAudioEndpointVolume).GUID;
+                object o;
+                if (dev.Activate(ref iid, 23 /* CLSCTX_ALL */, IntPtr.Zero, out o) != 0) return null;
+                return (IAudioEndpointVolume)o;
+            }
+            finally { Marshal.ReleaseComObject(dev); }
+        }
+        finally { Marshal.ReleaseComObject(en); }
+    }
+
+    // Master volume of the default output device, 0-100; -1 if it cannot be read.
+    public static int GetVolume()
+    {
+        IAudioEndpointVolume vol = DefaultVolume();
+        if (vol == null) return -1;
+        try
+        {
+            float level;
+            return vol.GetMasterVolumeLevelScalar(out level) == 0 ? (int)Math.Round(level * 100) : -1;
+        }
+        finally { Marshal.ReleaseComObject(vol); }
+    }
+
+    public static bool SetVolume(int percent)
+    {
+        IAudioEndpointVolume vol = DefaultVolume();
+        if (vol == null) return false;
+        try
+        {
+            Guid context = Guid.Empty;
+            return vol.SetMasterVolumeLevelScalar(Math.Max(0, Math.Min(100, percent)) / 100f, ref context) == 0;
+        }
+        finally { Marshal.ReleaseComObject(vol); }
     }
 
     // Switches to the device after the current default and returns it (null if there is nothing to switch to).
@@ -390,17 +447,18 @@ class Osd : Form
     }
 }
 
-// Popup with one slider per monitor (plus one for all of them); closes when it loses focus.
+// Popup with a brightness slider per monitor (plus one for all of them), the sound output choice
+// and a volume slider; every slider has a number box next to it. Closes when it loses focus.
 class BrightnessPanel : Form
 {
-    class Row { public IntPtr H; public TrackBar Bar; public Label Val; }
+    class Row { public IntPtr H; public TrackBar Bar; }
 
     readonly List<Row> rows = new List<Row>();
     readonly Dictionary<IntPtr, int> pending = new Dictionary<IntPtr, int>();
     readonly System.Windows.Forms.Timer debounce = new System.Windows.Forms.Timer();
     readonly System.Windows.Forms.Timer outsideClick = new System.Windows.Forms.Timer();
     TrackBar allBar;
-    Label allVal;
+    TrackBar volumeBar;
     bool loading;
     DateTime hiddenAt = DateTime.MinValue;
 
@@ -421,12 +479,28 @@ class BrightnessPanel : Form
         if (attach) AttachThreadInput(me, other, true);
         SetForegroundWindow(Handle);
         if (attach) AttachThreadInput(me, other, false);
+        if (GetForegroundWindow() != Handle)
+        {
+            // Second attempt: Windows lifts its foreground lock for the process that received the
+            // last input event, so inject a key press that no application reacts to and try again.
+            keybd_event(0xFC, 0, 0, UIntPtr.Zero);
+            keybd_event(0xFC, 0, 2, UIntPtr.Zero);
+            SetForegroundWindow(Handle);
+        }
         Activate();
     }
+
+    [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
 
     void Dismiss()
     {
         outsideClick.Stop();
+        // Reading Value commits a number that was typed but not yet confirmed with Enter.
+        foreach (Control c in Controls)
+        {
+            NumericUpDown num = c as NumericUpDown;
+            if (num != null) { decimal committed = num.Value; }
+        }
         Flush();
         hiddenAt = DateTime.Now;
         Hide();
@@ -477,7 +551,7 @@ class BrightnessPanel : Form
         while (Controls.Count > 0) Controls[0].Dispose();
         rows.Clear();
         allBar = null;
-        allVal = null;
+        volumeBar = null;
 
         int y = 12;
         Label title = new Label();
@@ -511,7 +585,7 @@ class BrightnessPanel : Form
             {
                 int sum = 0;
                 foreach (Mon m in mons) sum += m.Value;
-                AddRow("모두", sum / mons.Count, 0, 100, out allBar, out allVal, ref y);
+                AddRow("모두", sum / mons.Count, 0, 100, out allBar, ref y);
                 allBar.ValueChanged += delegate { OnAllChanged(); };
             }
             int index = 1;
@@ -523,7 +597,7 @@ class BrightnessPanel : Form
                 if (screen != null) text += "  (" + screen.Bounds.Width + "×" + screen.Bounds.Height + (screen.Primary ? ", 주 모니터" : "") + ")";
                 Row row = new Row();
                 row.H = m.H;
-                AddRow(text, m.Value, m.Min, m.Max, out row.Bar, out row.Val, ref y);
+                AddRow(text, m.Value, m.Min, m.Max, out row.Bar, ref y);
                 Row captured = row;
                 row.Bar.ValueChanged += delegate { OnRowChanged(captured); };
                 rows.Add(row);
@@ -557,9 +631,26 @@ class BrightnessPanel : Form
                 {
                     if (loading || !rb.Checked) return;
                     try { Audio.SetDefault(deviceId); } catch { }
+                    // Each device has its own volume; show the newly selected one's.
+                    int now = -1;
+                    try { now = Audio.GetVolume(); } catch { }
+                    if (volumeBar != null && now >= 0) { loading = true; volumeBar.Value = now; loading = false; }
                 };
                 Controls.Add(rb);
                 y += 26;
+            }
+
+            int volume = -1;
+            try { volume = Audio.GetVolume(); } catch { }
+            if (volume >= 0)
+            {
+                y += 6;
+                AddRow("음량", volume, 0, 100, out volumeBar, ref y);
+                volumeBar.ValueChanged += delegate
+                {
+                    if (loading) return;
+                    try { Audio.SetVolume(volumeBar.Value); } catch { }
+                };
             }
         }
         Height = y + 8;
@@ -567,7 +658,9 @@ class BrightnessPanel : Form
         Invalidate();
     }
 
-    void AddRow(string text, int value, int min, int max, out TrackBar bar, out Label val, ref int y)
+    // Adds a caption, a slider and a number box that mirror each other. Callers only listen to the
+    // slider's ValueChanged; a number typed into the box arrives there too.
+    void AddRow(string text, int value, int min, int max, out TrackBar bar, ref int y)
     {
         Label name = new Label();
         name.Text = text;
@@ -585,21 +678,30 @@ class BrightnessPanel : Form
         bar.LargeChange = 10;
         bar.Value = Math.Max(min, Math.Min(max, value));
         bar.Location = new Point(8, y);
-        bar.Size = new Size(270, 30);
+        bar.Size = new Size(256, 30);
         Controls.Add(bar);
 
-        val = new Label();
-        val.Text = bar.Value + "%";
-        val.TextAlign = ContentAlignment.MiddleRight;
-        val.Location = new Point(280, y + 2);
-        val.Size = new Size(46, 22);
-        Controls.Add(val);
+        NumericUpDown num = new NumericUpDown();
+        num.Minimum = min;
+        num.Maximum = max;
+        num.Value = bar.Value;
+        num.TextAlign = HorizontalAlignment.Right;
+        num.Location = new Point(270, y + 1);
+        num.Size = new Size(56, 23);
+        Controls.Add(num);
+
+        // Select the old number when the box gets focus so typing replaces it instead of appending.
+        // Deferred, because a mouse click would otherwise clear the selection right after.
+        num.Enter += delegate { BeginInvoke((MethodInvoker)delegate { if (!num.IsDisposed) num.Select(0, num.Text.Length); }); };
+
+        TrackBar slider = bar;
+        slider.ValueChanged += delegate { if (num.Value != slider.Value) num.Value = slider.Value; };
+        num.ValueChanged += delegate { if (slider.Value != (int)num.Value) slider.Value = (int)num.Value; };
         y += 40;
     }
 
     void OnRowChanged(Row row)
     {
-        row.Val.Text = row.Bar.Value + "%";
         if (loading) return;
         pending[row.H] = row.Bar.Value;
         debounce.Stop();
@@ -608,7 +710,6 @@ class BrightnessPanel : Form
 
     void OnAllChanged()
     {
-        allVal.Text = allBar.Value + "%";
         if (loading) return;
         loading = true;
         foreach (Row row in rows)
@@ -701,7 +802,13 @@ static class Program
             List<Mon> r;
             if (args[0].StartsWith("--audio"))
             {
-                // --audio-list | --audio-next | --audio-set <device id>
+                // --audio-list | --audio-next | --audio-set <device id> | --audio-volume [0-100]
+                if (args[0] == "--audio-volume")
+                {
+                    if (args.Length > 1) Audio.SetVolume(int.Parse(args[1]));
+                    File.WriteAllText(Path.Combine(Dir, "last.txt"), Audio.GetVolume().ToString());
+                    return 0;
+                }
                 if (args[0] == "--audio-next") Audio.Next();
                 else if (args[0] == "--audio-set" && args.Length > 1) Audio.SetDefault(args[1]);
                 else if (args[0] != "--audio-list") return 2;
