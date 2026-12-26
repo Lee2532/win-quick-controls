@@ -1,4 +1,5 @@
 // win-quick-controls: monitor brightness (DDC/CI) and sound output switching from hotkeys, a tray icon and a small panel.
+// Default hotkeys (changeable in the settings window, saved in hotkeys.txt):
 //   Ctrl+Alt+Up / Down       : all monitors +10 / -10
 //   Ctrl+Alt+Shift+Up / Down : only the monitor the mouse pointer is on
 //   Ctrl+Alt+B or tray icon  : open the panel (brightness sliders, sound output choice)
@@ -335,6 +336,275 @@ static class Audio
     }
 }
 
+// The configurable hotkeys. Index i in every array here is one action; its Windows hotkey id is i + 1.
+// Saved as "name=Control+Alt+Up" lines in hotkeys.txt next to the exe; an empty value means "not used".
+static class Hotkeys
+{
+    public static readonly string[] Names = { "all-up", "all-down", "one-up", "one-down", "panel", "audio" };
+    public static readonly string[] Titles =
+    {
+        "모든 모니터 밝게", "모든 모니터 어둡게", "커서가 있는 모니터 밝게", "커서가 있는 모니터 어둡게", "조절 창 열기 / 닫기", "소리 출력 장치 전환"
+    };
+    public static readonly Keys[] Defaults =
+    {
+        Keys.Control | Keys.Alt | Keys.Up, Keys.Control | Keys.Alt | Keys.Down,
+        Keys.Control | Keys.Alt | Keys.Shift | Keys.Up, Keys.Control | Keys.Alt | Keys.Shift | Keys.Down,
+        Keys.Control | Keys.Alt | Keys.B, Keys.Control | Keys.Alt | Keys.S
+    };
+
+    static string FilePath { get { return Path.Combine(Program.Dir, "hotkeys.txt"); } }
+
+    // Missing or unreadable entries fall back to their default.
+    public static Keys[] Load()
+    {
+        Keys[] result = (Keys[])Defaults.Clone();
+        if (!File.Exists(FilePath)) return result;
+        try
+        {
+            foreach (string line in File.ReadAllLines(FilePath))
+            {
+                int eq = line.IndexOf('=');
+                if (eq < 0) continue;
+                int i = Array.IndexOf(Names, line.Substring(0, eq).Trim());
+                if (i < 0) continue;
+                string value = line.Substring(eq + 1).Trim();
+                Keys parsed = Keys.None;
+                try
+                {
+                    if (value.Length > 0)
+                        foreach (string part in value.Split('+')) parsed |= (Keys)Enum.Parse(typeof(Keys), part.Trim(), true);
+                }
+                catch (ArgumentException) { continue; }
+                if (parsed == Keys.None || IsUsable(parsed)) result[i] = parsed;
+            }
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        return result;
+    }
+
+    public static void Save(Keys[] keys)
+    {
+        string[] lines = new string[keys.Length];
+        for (int i = 0; i < keys.Length; i++)
+        {
+            string v = "";
+            if (keys[i] != Keys.None)
+            {
+                if ((keys[i] & Keys.Control) != 0) v += "Control+";
+                if ((keys[i] & Keys.Alt) != 0) v += "Alt+";
+                if ((keys[i] & Keys.Shift) != 0) v += "Shift+";
+                v += (keys[i] & Keys.KeyCode).ToString();
+            }
+            lines[i] = Names[i] + "=" + v;
+        }
+        File.WriteAllLines(FilePath, lines);
+    }
+
+    // A global hotkey takes the key away from every other program, so ordinary keys need Ctrl or Alt.
+    // Function and media keys may be used alone.
+    public static bool IsUsable(Keys k)
+    {
+        Keys code = k & Keys.KeyCode;
+        if (code == Keys.None || code == Keys.ControlKey || code == Keys.Menu || code == Keys.ShiftKey) return false;
+        if ((k & (Keys.Control | Keys.Alt)) != 0) return true;
+        return (code >= Keys.F1 && code <= Keys.F24) || (code >= Keys.BrowserBack && code <= Keys.LaunchApplication2);
+    }
+
+    public static string Text(Keys k)
+    {
+        if (k == Keys.None) return "사용 안 함";
+        string t = "";
+        if ((k & Keys.Control) != 0) t += "Ctrl + ";
+        if ((k & Keys.Alt) != 0) t += "Alt + ";
+        if ((k & Keys.Shift) != 0) t += "Shift + ";
+        return t + KeyName(k & Keys.KeyCode);
+    }
+
+    static string KeyName(Keys code)
+    {
+        if (code >= Keys.D0 && code <= Keys.D9) return ((char)code).ToString();
+        switch (code)
+        {
+            case Keys.Up: return "↑";
+            case Keys.Down: return "↓";
+            case Keys.Left: return "←";
+            case Keys.Right: return "→";
+            case Keys.PageUp: return "PageUp";
+            case Keys.PageDown: return "PageDown";
+            case Keys.Enter: return "Enter";
+            case Keys.Back: return "Backspace";
+            case Keys.Oemplus: return "=";
+            case Keys.OemMinus: return "-";
+            case Keys.Oemcomma: return ",";
+            case Keys.OemPeriod: return ".";
+            case Keys.OemQuestion: return "/";
+            case Keys.OemSemicolon: return ";";
+            case Keys.OemQuotes: return "'";
+            case Keys.OemOpenBrackets: return "[";
+            case Keys.OemCloseBrackets: return "]";
+            case Keys.OemPipe: return "\\";
+            case Keys.Oemtilde: return "`";
+        }
+        return code.ToString();
+    }
+}
+
+// Read-only box that shows the key combination pressed while it has focus.
+class HotkeyBox : TextBox
+{
+    Keys value;
+    public event EventHandler Changed;
+    public event EventHandler Rejected;
+
+    public HotkeyBox()
+    {
+        ReadOnly = true;
+        BackColor = Color.White;
+        ImeMode = ImeMode.Disable; // otherwise the Korean IME swallows letter keys
+        ShortcutsEnabled = false;
+        TextAlign = HorizontalAlignment.Center;
+        Text = Hotkeys.Text(Keys.None);
+    }
+
+    public Keys Value
+    {
+        get { return value; }
+        set { this.value = value; Text = Hotkeys.Text(value); if (Changed != null) Changed(this, EventArgs.Empty); }
+    }
+
+    protected override void OnEnter(EventArgs e) { base.OnEnter(e); BackColor = Color.FromArgb(255, 248, 214); }
+    protected override void OnLeave(EventArgs e) { base.OnLeave(e); BackColor = Color.White; }
+
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        Keys code = keyData & Keys.KeyCode;
+        // Leave the keys that operate the window itself alone.
+        if (keyData == Keys.Tab || keyData == (Keys.Shift | Keys.Tab) || keyData == Keys.Escape || keyData == Keys.Enter || keyData == (Keys.Alt | Keys.F4))
+            return base.ProcessCmdKey(ref msg, keyData);
+        if (code == Keys.ControlKey || code == Keys.Menu || code == Keys.ShiftKey) return true; // wait for the main key
+        if (keyData == Keys.Back || keyData == Keys.Delete) Value = Keys.None;
+        else if (Hotkeys.IsUsable(keyData)) Value = keyData;
+        else if (Rejected != null) Rejected(this, EventArgs.Empty);
+        return true;
+    }
+}
+
+class HotkeySettings : Form
+{
+    readonly Osd osd;
+    readonly HotkeyBox[] boxes = new HotkeyBox[Hotkeys.Names.Length];
+    readonly Label status = new Label();
+
+    public HotkeySettings(Osd owner)
+    {
+        osd = owner;
+        Text = "단축키 설정";
+        Font = new Font("Malgun Gothic", 9f);
+        BackColor = Color.White;
+        FormBorderStyle = FormBorderStyle.FixedDialog;
+        MaximizeBox = false;
+        MinimizeBox = false;
+        TopMost = true;
+        StartPosition = FormStartPosition.CenterScreen;
+
+        Label hint = new Label();
+        hint.Text = "칸을 클릭하고 원하는 키 조합을 누르세요.\nBackspace를 누르면 그 단축키를 쓰지 않습니다.";
+        hint.Location = new Point(16, 12);
+        hint.Size = new Size(380, 38);
+        Controls.Add(hint);
+
+        int y = 58;
+        for (int i = 0; i < boxes.Length; i++)
+        {
+            Label name = new Label();
+            name.Text = Hotkeys.Titles[i];
+            name.Location = new Point(16, y + 4);
+            name.Size = new Size(180, 20);
+            Controls.Add(name);
+
+            HotkeyBox box = new HotkeyBox();
+            box.Location = new Point(200, y);
+            box.Size = new Size(196, 24);
+            box.Value = osd.Current[i];
+            box.Changed += delegate { status.Text = ""; };
+            box.Rejected += delegate { Fail("Ctrl 또는 Alt와 함께 누르세요. (F1~F24, 미디어 키는 단독 가능)"); };
+            Controls.Add(box);
+            boxes[i] = box;
+            y += 32;
+        }
+
+        status.ForeColor = Color.FromArgb(192, 0, 0);
+        status.Location = new Point(16, y + 2);
+        status.Size = new Size(380, 36);
+        Controls.Add(status);
+        y += 42;
+
+        Button reset = AddButton("기본값", 16, y);
+        reset.Click += delegate { for (int i = 0; i < boxes.Length; i++) boxes[i].Value = Hotkeys.Defaults[i]; };
+        Button save = AddButton("저장", 220, y);
+        save.Click += delegate { SaveAndClose(); };
+        Button cancel = AddButton("취소", 312, y);
+        cancel.Click += delegate { Close(); };
+        AcceptButton = save;
+        CancelButton = cancel;
+        ClientSize = new Size(412, y + 42);
+    }
+
+    Button AddButton(string text, int x, int y)
+    {
+        Button b = new Button();
+        b.Text = text;
+        b.Location = new Point(x, y);
+        b.Size = new Size(84, 28);
+        Controls.Add(b);
+        return b;
+    }
+
+    void Fail(string text) { status.Text = text; }
+
+    void SaveAndClose()
+    {
+        Keys[] keys = new Keys[boxes.Length];
+        for (int i = 0; i < keys.Length; i++)
+        {
+            keys[i] = boxes[i].Value;
+            int same = keys[i] == Keys.None ? -1 : Array.IndexOf(keys, keys[i], 0, i);
+            if (same >= 0)
+            {
+                Fail(Hotkeys.Text(keys[i]) + " 이(가) 두 곳에 지정되어 있습니다.");
+                boxes[i].Select();
+                return;
+            }
+        }
+
+        List<int> failed = osd.Register(keys);
+        if (failed.Count > 0)
+        {
+            osd.Unregister(); // this window is still active, so keep them off
+            Fail(Hotkeys.Text(keys[failed[0]]) + " 은(는) 다른 프로그램이나 Windows가 쓰고 있습니다.");
+            boxes[failed[0]].Select();
+            return;
+        }
+        try { Hotkeys.Save(keys); }
+        catch (Exception ex)
+        {
+            osd.Unregister();
+            Fail("저장하지 못했습니다: " + ex.Message);
+            return;
+        }
+        osd.Current = keys;
+        Program.ReportHotkeyFailures(failed, keys);
+        Close();
+    }
+
+    // The global hotkeys are off while this window is active: otherwise pressing a combination
+    // that is already in use would run its action instead of reaching the box.
+    protected override void OnActivated(EventArgs e) { base.OnActivated(e); osd.Unregister(); }
+    protected override void OnDeactivate(EventArgs e) { base.OnDeactivate(e); osd.Register(osd.Current); }
+    protected override void OnFormClosed(FormClosedEventArgs e) { base.OnFormClosed(e); osd.Register(osd.Current); }
+}
+
 // Small on-screen readout shown after a hotkey; also owns the global hotkeys.
 class Osd : Form
 {
@@ -347,8 +617,10 @@ class Osd : Form
 
     readonly Label label = new Label();
     readonly System.Windows.Forms.Timer hideTimer = new System.Windows.Forms.Timer();
-    public string RegisterError;
     public BrightnessPanel Panel;
+    public event EventHandler HotkeysChanged;
+    Keys[] current;
+    HotkeySettings settings;
 
     public Osd()
     {
@@ -367,20 +639,46 @@ class Osd : Form
         hideTimer.Tick += delegate { hideTimer.Stop(); Hide(); };
 
         IntPtr h = Handle; // force handle creation so hotkeys work while hidden
-        const uint MOD_ALT = 1, MOD_CONTROL = 2, MOD_SHIFT = 4;
-        Reg(h, ID_UP, MOD_CONTROL | MOD_ALT, Keys.Up, "Ctrl+Alt+Up");
-        Reg(h, ID_DOWN, MOD_CONTROL | MOD_ALT, Keys.Down, "Ctrl+Alt+Down");
-        Reg(h, ID_ONE_UP, MOD_CONTROL | MOD_ALT | MOD_SHIFT, Keys.Up, "Ctrl+Alt+Shift+Up");
-        Reg(h, ID_ONE_DOWN, MOD_CONTROL | MOD_ALT | MOD_SHIFT, Keys.Down, "Ctrl+Alt+Shift+Down");
-        Reg(h, ID_PANEL, MOD_CONTROL | MOD_ALT, Keys.B, "Ctrl+Alt+B");
-        Reg(h, ID_AUDIO, MOD_CONTROL | MOD_ALT, Keys.S, "Ctrl+Alt+S");
+        current = Hotkeys.Load();
+        Program.ReportHotkeyFailures(Register(current), current);
     }
 
-    void Reg(IntPtr h, int id, uint mods, Keys key, string name)
+    // The combinations in effect, in the order of Hotkeys.Names.
+    public Keys[] Current
     {
-        if (!RegisterHotKey(h, id, mods, (uint)key)) RegisterError = (RegisterError == null ? "" : RegisterError + ", ") + name;
+        get { return current; }
+        set { current = value; if (HotkeysChanged != null) HotkeysChanged(this, EventArgs.Empty); }
     }
 
+    // Replaces all registered hotkeys; returns the indexes Windows refused (already taken elsewhere).
+    public List<int> Register(Keys[] keys)
+    {
+        const uint MOD_ALT = 1, MOD_CONTROL = 2, MOD_SHIFT = 4;
+        Unregister();
+        List<int> failed = new List<int>();
+        for (int i = 0; i < keys.Length; i++)
+        {
+            if (keys[i] == Keys.None) continue;
+            uint mods = 0;
+            if ((keys[i] & Keys.Control) != 0) mods |= MOD_CONTROL;
+            if ((keys[i] & Keys.Alt) != 0) mods |= MOD_ALT;
+            if ((keys[i] & Keys.Shift) != 0) mods |= MOD_SHIFT;
+            if (!RegisterHotKey(Handle, i + 1, mods, (uint)(keys[i] & Keys.KeyCode))) failed.Add(i);
+        }
+        return failed;
+    }
+
+    public void Unregister()
+    {
+        for (int id = ID_UP; id <= ID_AUDIO; id++) UnregisterHotKey(Handle, id);
+    }
+
+    public void OpenSettings()
+    {
+        if (settings == null || settings.IsDisposed) settings = new HotkeySettings(this);
+        settings.Show();
+        settings.Activate();
+    }
     protected override bool ShowWithoutActivation { get { return true; } }
 
     protected override CreateParams CreateParams
@@ -442,7 +740,7 @@ class Osd : Form
 
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
-        for (int id = ID_UP; id <= ID_AUDIO; id++) UnregisterHotKey(Handle, id);
+        Unregister();
         base.OnFormClosed(e);
     }
 }
@@ -461,6 +759,7 @@ class BrightnessPanel : Form
     TrackBar volumeBar;
     bool loading;
     DateTime hiddenAt = DateTime.MinValue;
+    public event EventHandler SettingsRequested;
 
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, IntPtr pid);
@@ -653,6 +952,14 @@ class BrightnessPanel : Form
                 };
             }
         }
+        LinkLabel link = new LinkLabel();
+        link.Text = "단축키 설정";
+        link.AutoSize = true;
+        link.Location = new Point(14, y + 2);
+        link.LinkClicked += delegate { if (SettingsRequested != null) SettingsRequested(this, EventArgs.Empty); };
+        Controls.Add(link);
+        y += 24;
+
         Height = y + 8;
         loading = false;
         Invalidate();
@@ -767,7 +1074,7 @@ class BrightnessPanel : Form
 
 static class Program
 {
-    static string Dir { get { return Path.GetDirectoryName(Application.ExecutablePath); } }
+    internal static string Dir { get { return Path.GetDirectoryName(Application.ExecutablePath); } }
 
     static void Log(string message)
     {
@@ -776,6 +1083,19 @@ static class Program
             string path = Path.Combine(Dir, "app.log");
             if (File.Exists(path) && new FileInfo(path).Length > 200 * 1024) File.Delete(path);
             File.AppendAllText(path, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  " + message + Environment.NewLine);
+        }
+        catch { }
+    }
+
+    // error.log exists only while some hotkey could not be registered.
+    internal static void ReportHotkeyFailures(List<int> failed, Keys[] keys)
+    {
+        try
+        {
+            string path = Path.Combine(Dir, "error.log");
+            if (failed.Count == 0) { File.Delete(path); return; }
+            string names = string.Join(", ", failed.ConvertAll(delegate(int i) { return Hotkeys.Text(keys[i]); }).ToArray());
+            File.WriteAllText(path, DateTime.Now + " hotkey registration failed: " + names);
         }
         catch { }
     }
@@ -861,15 +1181,20 @@ static class Program
             BrightnessPanel panel = new BrightnessPanel();
             osd.Panel = panel;
 
-            string log = Path.Combine(Dir, "error.log");
-            if (osd.RegisterError != null) File.WriteAllText(log, DateTime.Now + " hotkey registration failed: " + osd.RegisterError);
-            else if (File.Exists(log)) File.Delete(log);
+            panel.SettingsRequested += delegate { osd.OpenSettings(); };
 
             NotifyIcon tray = new NotifyIcon();
             tray.Icon = MakeIcon();
-            tray.Text = "밝기 · 소리 출력 (Ctrl+Alt+B)";
+            EventHandler updateTip = delegate
+            {
+                Keys open = osd.Current[Array.IndexOf(Hotkeys.Names, "panel")];
+                tray.Text = "밝기 · 소리 출력" + (open == Keys.None ? "" : " (" + Hotkeys.Text(open) + ")");
+            };
+            updateTip(null, null);
+            osd.HotkeysChanged += updateTip;
             ContextMenuStrip menu = new ContextMenuStrip();
             menu.Items.Add("밝기 · 소리 출력 열기", null, delegate { panel.Toggle(); });
+            menu.Items.Add("단축키 설정...", null, delegate { osd.OpenSettings(); });
             menu.Items.Add("종료", null, delegate { Application.Exit(); });
             tray.ContextMenuStrip = menu;
             tray.MouseClick += delegate(object s, MouseEventArgs e) { if (e.Button == MouseButtons.Left) panel.Toggle(); };
