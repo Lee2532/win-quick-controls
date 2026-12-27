@@ -4,6 +4,7 @@
 //   Ctrl+Alt+Shift+Up / Down : only the monitor the mouse pointer is on
 //   Ctrl+Alt+B or tray icon  : open the panel (brightness sliders, sound output choice)
 //   Ctrl+Alt+S               : switch the default sound output to the next device
+//   Ctrl+Alt+PageUp/PageDown : fit the active window to the top / bottom half of its monitor
 // Command line (no UI, runs once and exits):
 //   WinQuickControls.exe --up | --down | --get | --set <0-100> | --set <a,b,...>
 //   WinQuickControls.exe --audio-list | --audio-next | --audio-set <device id> | --audio-volume [0-100]
@@ -336,20 +337,94 @@ static class Audio
     }
 }
 
+// Fits the active window to the top or bottom half of its monitor, which Windows 10 cannot do itself.
+static class WindowSnap
+{
+    [StructLayout(LayoutKind.Sequential)] struct RECT { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)] struct MONITORINFO { public int Size; public RECT Monitor; public RECT Work; public int Flags; }
+
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern IntPtr GetShellWindow();
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, System.Text.StringBuilder name, int max);
+    [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr h, int index);
+    [DllImport("user32.dll")] static extern bool IsZoomed(IntPtr h);
+    [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int cmd);
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int height, uint flags);
+    [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr h, uint flags);
+    [DllImport("user32.dll")] static extern bool GetMonitorInfo(IntPtr monitor, ref MONITORINFO info);
+    [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+    [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h, int attribute, out RECT r, int size);
+
+    // Returns null on success, otherwise a message to show.
+    public static string ToHalf(bool top)
+    {
+        // Work in real pixels, so monitors with different scaling are measured correctly.
+        IntPtr oldContext = IntPtr.Zero;
+        try { oldContext = SetThreadDpiAwarenessContext(new IntPtr(-4)); } // per-monitor v2
+        catch (EntryPointNotFoundException) { }
+        try { return Snap(GetForegroundWindow(), top); }
+        finally { if (oldContext != IntPtr.Zero) SetThreadDpiAwarenessContext(oldContext); }
+    }
+
+    static string Snap(IntPtr h, bool top)
+    {
+        const int GWL_STYLE = -16, WS_THICKFRAME = 0x00040000, SW_RESTORE = 9;
+        if (h == IntPtr.Zero || h == GetShellWindow()) return "맞출 창이 없습니다";
+        System.Text.StringBuilder cls = new System.Text.StringBuilder(64);
+        GetClassName(h, cls, cls.Capacity);
+        string name = cls.ToString();
+        if (name == "WorkerW" || name == "Shell_TrayWnd" || name == "Shell_SecondaryTrayWnd") return "맞출 창이 없습니다";
+        if ((GetWindowLong(h, GWL_STYLE) & WS_THICKFRAME) == 0) return "크기를 바꿀 수 없는 창입니다";
+
+        // Pick the monitor first: restoring a maximized window can move it to another one.
+        MONITORINFO mi = new MONITORINFO();
+        mi.Size = Marshal.SizeOf(typeof(MONITORINFO));
+        if (!GetMonitorInfo(MonitorFromWindow(h, 2), ref mi)) return "창을 옮기지 못했습니다";
+        RECT t = mi.Work;
+        int middle = t.Top + (t.Bottom - t.Top) / 2;
+        if (top) t.Bottom = middle; else t.Top = middle;
+
+        if (IsZoomed(h)) ShowWindow(h, SW_RESTORE);
+        if (!Place(h, t)) return "창을 옮기지 못했습니다 (관리자 권한 창일 수 있음)";
+
+        // Windows 10 windows have invisible resize borders; grow by them so the visible edges meet.
+        RECT outer, visible;
+        if (GetWindowRect(h, out outer) && DwmGetWindowAttribute(h, 9 /* EXTENDED_FRAME_BOUNDS */, out visible, 16) == 0)
+        {
+            t.Left -= Border(visible.Left - outer.Left);
+            t.Top -= Border(visible.Top - outer.Top);
+            t.Right += Border(outer.Right - visible.Right);
+            t.Bottom += Border(outer.Bottom - visible.Bottom);
+            Place(h, t);
+        }
+        return null;
+    }
+
+    static int Border(int n) { return n > 0 && n < 40 ? n : 0; }
+
+    static bool Place(IntPtr h, RECT r)
+    {
+        return SetWindowPos(h, IntPtr.Zero, r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top, 0x0014); // NOZORDER | NOACTIVATE
+    }
+}
+
 // The configurable hotkeys. Index i in every array here is one action; its Windows hotkey id is i + 1.
 // Saved as "name=Control+Alt+Up" lines in hotkeys.txt next to the exe; an empty value means "not used".
 static class Hotkeys
 {
-    public static readonly string[] Names = { "all-up", "all-down", "one-up", "one-down", "panel", "audio" };
+    public static readonly string[] Names = { "all-up", "all-down", "one-up", "one-down", "panel", "audio", "top-half", "bottom-half" };
     public static readonly string[] Titles =
     {
-        "모든 모니터 밝게", "모든 모니터 어둡게", "커서가 있는 모니터 밝게", "커서가 있는 모니터 어둡게", "조절 창 열기 / 닫기", "소리 출력 장치 전환"
+        "모든 모니터 밝게", "모든 모니터 어둡게", "커서가 있는 모니터 밝게", "커서가 있는 모니터 어둡게", "조절 창 열기 / 닫기", "소리 출력 장치 전환",
+        "현재 창을 위 절반에", "현재 창을 아래 절반에"
     };
     public static readonly Keys[] Defaults =
     {
         Keys.Control | Keys.Alt | Keys.Up, Keys.Control | Keys.Alt | Keys.Down,
         Keys.Control | Keys.Alt | Keys.Shift | Keys.Up, Keys.Control | Keys.Alt | Keys.Shift | Keys.Down,
-        Keys.Control | Keys.Alt | Keys.B, Keys.Control | Keys.Alt | Keys.S
+        Keys.Control | Keys.Alt | Keys.B, Keys.Control | Keys.Alt | Keys.S,
+        Keys.Control | Keys.Alt | Keys.PageUp, Keys.Control | Keys.Alt | Keys.PageDown
     };
 
     static string FilePath { get { return Path.Combine(Program.Dir, "hotkeys.txt"); } }
@@ -609,7 +684,7 @@ class HotkeySettings : Form
 class Osd : Form
 {
     const int WM_HOTKEY = 0x0312;
-    const int ID_UP = 1, ID_DOWN = 2, ID_ONE_UP = 3, ID_ONE_DOWN = 4, ID_PANEL = 5, ID_AUDIO = 6;
+    const int ID_UP = 1, ID_DOWN = 2, ID_ONE_UP = 3, ID_ONE_DOWN = 4, ID_PANEL = 5, ID_AUDIO = 6, ID_TOP = 7, ID_BOTTOM = 8;
     const int STEP = 10;
 
     [DllImport("user32.dll", SetLastError = true)] static extern bool RegisterHotKey(IntPtr hWnd, int id, uint mods, uint vk);
@@ -670,7 +745,7 @@ class Osd : Form
 
     public void Unregister()
     {
-        for (int id = ID_UP; id <= ID_AUDIO; id++) UnregisterHotKey(Handle, id);
+        for (int id = ID_UP; id <= ID_BOTTOM; id++) UnregisterHotKey(Handle, id);
     }
 
     public void OpenSettings()
@@ -711,6 +786,11 @@ class Osd : Form
                 catch (Exception ex) { text = "소리 전환 실패: " + ex.Message; }
                 if (Panel != null && Panel.Visible) Panel.Reload();
                 ShowText(text, Screen.FromPoint(Cursor.Position));
+            }
+            else if (id == ID_TOP || id == ID_BOTTOM)
+            {
+                string problem = WindowSnap.ToHalf(id == ID_TOP);
+                if (problem != null) ShowText(problem, Screen.FromPoint(Cursor.Position));
             }
             else
             {
