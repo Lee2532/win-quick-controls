@@ -940,7 +940,278 @@ class HeadsetWatch
     {
         bool ok = Audio.SetDefault(dev.Id);
         Program.Log((ok ? "sound output -> " : "could not switch to ") + dev.Name);
-        if (ok) switched(dev.Name);
+        if (ok) switched("소리  " + dev.Name);
+    }
+}
+
+// What to do once after signing in to Windows. Saved as "name=value" lines in routine.txt next to the
+// exe; without that file nothing happens.
+class Routine
+{
+    public bool Enabled;
+    public int Delay = 5;        // seconds after the app starts
+    public int Brightness = -1;  // -1: leave alone
+    public int Volume = -1;
+    public List<string> Open = new List<string>(); // programs, files, shortcuts, folders or web addresses
+
+    static string FilePath { get { return Path.Combine(Program.Dir, "routine.txt"); } }
+    public static bool Exists { get { return File.Exists(FilePath); } }
+
+    public static Routine Load()
+    {
+        Routine r = new Routine();
+        if (!Exists) return r;
+        foreach (string line in File.ReadAllLines(FilePath))
+        {
+            int eq = line.IndexOf('=');
+            if (eq < 0) continue;
+            string name = line.Substring(0, eq).Trim(), value = line.Substring(eq + 1).Trim();
+            int n;
+            bool number = int.TryParse(value, out n);
+            if (name == "enabled") r.Enabled = value == "1";
+            else if (name == "delay" && number) r.Delay = Math.Max(0, Math.Min(300, n));
+            else if (name == "brightness" && number) r.Brightness = Math.Max(-1, Math.Min(100, n));
+            else if (name == "volume" && number) r.Volume = Math.Max(-1, Math.Min(100, n));
+            else if (name == "open" && value.Length > 0) r.Open.Add(value);
+        }
+        return r;
+    }
+
+    public void Save()
+    {
+        List<string> lines = new List<string>();
+        lines.Add("enabled=" + (Enabled ? "1" : "0"));
+        lines.Add("delay=" + Delay);
+        lines.Add("brightness=" + Brightness);
+        lines.Add("volume=" + Volume);
+        foreach (string item in Open) lines.Add("open=" + item);
+        File.WriteAllLines(FilePath, lines.ToArray());
+    }
+
+    // True only for the first call after signing in, so restarting the app does not repeat the routine.
+    // The mark is a volatile registry key, which Windows itself drops when the user signs out.
+    static bool FirstTimeThisSignIn()
+    {
+        const string name = @"Software\WinQuickControls-RoutineDone";
+        using (Microsoft.Win32.RegistryKey old = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(name))
+            if (old != null) return false;
+        using (Microsoft.Win32.Registry.CurrentUser.CreateSubKey(name, Microsoft.Win32.RegistryKeyPermissionCheck.Default, Microsoft.Win32.RegistryOptions.Volatile)) { }
+        return true;
+    }
+
+    public static void RunAtSignIn(Action<string> notify)
+    {
+        try
+        {
+            if (!FirstTimeThisSignIn()) return;
+            Routine r = Load();
+            if (r.Enabled) r.Start(r.Delay, notify);
+        }
+        catch (Exception ex) { Program.Log("routine: " + ex.Message); }
+    }
+
+    // Runs in the background; a step that fails is reported and does not stop the others.
+    public void Start(int delay, Action<string> notify)
+    {
+        Thread t = new Thread(delegate()
+        {
+            Thread.Sleep(delay * 1000);
+            List<string> problems = new List<string>();
+            if (Brightness >= 0)
+            {
+                // Right after signing in the monitors may not answer yet.
+                int count = 0;
+                for (int attempt = 0; attempt < 5 && count == 0; attempt++)
+                {
+                    if (attempt > 0) Thread.Sleep(2000);
+                    count = Ddc.Apply(delegate(int c) { return Brightness; }, IntPtr.Zero).Count;
+                }
+                if (count == 0) problems.Add("밝기");
+            }
+            if (Volume >= 0)
+            {
+                bool ok = false;
+                try { ok = Audio.SetVolume(Volume); } catch (Exception ex) { Program.Log("routine: volume: " + ex.Message); }
+                if (!ok) problems.Add("음량");
+            }
+            foreach (string item in Open)
+            {
+                try
+                {
+                    System.Diagnostics.ProcessStartInfo info = new System.Diagnostics.ProcessStartInfo(Environment.ExpandEnvironmentVariables(item));
+                    info.UseShellExecute = true;
+                    if (File.Exists(info.FileName)) info.WorkingDirectory = Path.GetDirectoryName(Path.GetFullPath(info.FileName));
+                    using (System.Diagnostics.Process.Start(info)) { }
+                }
+                catch (Exception ex)
+                {
+                    Program.Log("routine: could not open " + item + ": " + ex.Message);
+                    problems.Add(ShortName(item));
+                }
+            }
+            Program.Log("routine finished" + (problems.Count == 0 ? "" : ", failed: " + string.Join(", ", problems.ToArray())));
+            notify(problems.Count == 0 ? "시작 루틴 완료" : "시작 루틴 실패: " + string.Join(", ", problems.ToArray()));
+        });
+        t.IsBackground = true;
+        t.SetApartmentState(ApartmentState.STA); // some shell handlers need it
+        t.Start();
+    }
+
+    static string ShortName(string item)
+    {
+        int cut = item.TrimEnd('\\', '/').LastIndexOfAny(new char[] { '\\', '/' });
+        return cut < 0 ? item : item.Substring(cut + 1);
+    }
+}
+
+class RoutineSettings : Form
+{
+    readonly CheckBox enabled = new CheckBox(), useBrightness = new CheckBox(), useVolume = new CheckBox();
+    readonly NumericUpDown brightness = new NumericUpDown(), volume = new NumericUpDown(), delay = new NumericUpDown();
+    readonly ListBox list = new ListBox();
+    readonly TextBox entry = new TextBox();
+    readonly Label status = new Label();
+
+    public RoutineSettings(Action<string> notify)
+    {
+        Text = "시작 루틴 설정";
+        Font = new Font("Malgun Gothic", 9f);
+        BackColor = Color.White;
+        FormBorderStyle = FormBorderStyle.FixedDialog;
+        MaximizeBox = false;
+        MinimizeBox = false;
+        TopMost = true;
+        StartPosition = FormStartPosition.CenterScreen;
+
+        Routine r = Routine.Load();
+        AddCheck(enabled, "Windows에 로그인할 때 한 번 실행", 14, r.Enabled || !Routine.Exists);
+        AddLabel("로그인 후 대기 (초)", 32, 47);
+        AddNumber(delay, 44, 300, r.Delay);
+        AddCheck(useBrightness, "모든 모니터 밝기", 76, r.Brightness >= 0);
+        AddNumber(brightness, 76, 100, r.Brightness >= 0 ? r.Brightness : 50);
+        AddCheck(useVolume, "음량", 108, r.Volume >= 0);
+        AddNumber(volume, 108, 100, r.Volume >= 0 ? r.Volume : 30);
+        // Changing a number means it is wanted.
+        brightness.ValueChanged += delegate { useBrightness.Checked = true; };
+        volume.ValueChanged += delegate { useVolume.Checked = true; };
+
+        AddLabel("열기 (프로그램, 파일, 폴더, 웹 주소)", 16, 146);
+        list.Location = new Point(16, 168);
+        list.Size = new Size(380, 110);
+        list.HorizontalScrollbar = true;
+        foreach (string item in r.Open) list.Items.Add(item);
+        list.KeyDown += delegate(object s, KeyEventArgs e) { if (e.KeyCode == Keys.Delete) RemoveSelected(); };
+        Controls.Add(list);
+
+        entry.Location = new Point(16, 286);
+        entry.Size = new Size(200, 24);
+        Controls.Add(entry);
+        AddButton("추가", 222, 284, 52).Click += delegate { AddEntry(); };
+        AddButton("찾기...", 278, 284, 60).Click += delegate { Browse(); };
+        AddButton("삭제", 342, 284, 54).Click += delegate { RemoveSelected(); };
+
+        status.ForeColor = Color.FromArgb(192, 0, 0);
+        status.Location = new Point(16, 318);
+        status.Size = new Size(380, 20);
+        Controls.Add(status);
+
+        AddButton("지금 실행", 16, 342, 90).Click += delegate { Collect().Start(0, notify); };
+        Button save = AddButton("저장", 220, 342, 84);
+        save.Click += delegate
+        {
+            try { Collect().Save(); Close(); }
+            catch (Exception ex) { status.Text = "저장하지 못했습니다: " + ex.Message; }
+        };
+        Button cancel = AddButton("취소", 312, 342, 84);
+        cancel.Click += delegate { Close(); };
+        CancelButton = cancel;
+        // Enter adds the typed item while the cursor is in the text box, otherwise it saves.
+        AcceptButton = save;
+        entry.KeyDown += delegate(object s, KeyEventArgs e) { if (e.KeyCode == Keys.Enter) { AddEntry(); e.SuppressKeyPress = true; } };
+        entry.Enter += delegate { AcceptButton = null; };
+        entry.Leave += delegate { AcceptButton = save; };
+        ClientSize = new Size(412, 384);
+    }
+
+    Routine Collect()
+    {
+        AddEntry(); // include something typed but not yet added
+        Routine r = new Routine();
+        r.Enabled = enabled.Checked;
+        r.Delay = (int)delay.Value;
+        r.Brightness = useBrightness.Checked ? (int)brightness.Value : -1;
+        r.Volume = useVolume.Checked ? (int)volume.Value : -1;
+        foreach (string item in list.Items) r.Open.Add(item);
+        return r;
+    }
+
+    void AddEntry()
+    {
+        string text = entry.Text.Trim().Trim('"');
+        if (text.Length == 0) return;
+        if (text.StartsWith("www.", StringComparison.OrdinalIgnoreCase)) text = "https://" + text;
+        if (!list.Items.Contains(text)) list.Items.Add(text);
+        entry.Clear();
+    }
+
+    void Browse()
+    {
+        using (OpenFileDialog dialog = new OpenFileDialog())
+        {
+            dialog.Title = "로그인할 때 열 프로그램이나 파일";
+            dialog.Filter = "모든 파일|*.*";
+            dialog.DereferenceLinks = false; // keep shortcuts, they carry the program's arguments
+            dialog.InitialDirectory = Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms);
+            dialog.Multiselect = true;
+            if (dialog.ShowDialog(this) != DialogResult.OK) return;
+            foreach (string file in dialog.FileNames) if (!list.Items.Contains(file)) list.Items.Add(file);
+        }
+    }
+
+    void RemoveSelected()
+    {
+        int i = list.SelectedIndex;
+        if (i < 0) return;
+        list.Items.RemoveAt(i);
+        if (list.Items.Count > 0) list.SelectedIndex = Math.Min(i, list.Items.Count - 1);
+    }
+
+    void AddCheck(CheckBox box, string text, int y, bool on)
+    {
+        box.Text = text;
+        box.Location = new Point(16, y);
+        box.Size = new Size(300, 24);
+        box.Checked = on;
+        Controls.Add(box);
+    }
+
+    void AddLabel(string text, int x, int y)
+    {
+        Label l = new Label();
+        l.Text = text;
+        l.AutoSize = true;
+        l.Location = new Point(x, y);
+        Controls.Add(l);
+    }
+
+    void AddNumber(NumericUpDown num, int y, int max, int value)
+    {
+        num.Maximum = max;
+        num.Value = value;
+        num.TextAlign = HorizontalAlignment.Right;
+        num.Location = new Point(336, y);
+        num.Size = new Size(60, 24);
+        Controls.Add(num);
+    }
+
+    Button AddButton(string text, int x, int y, int width)
+    {
+        Button b = new Button();
+        b.Text = text;
+        b.Location = new Point(x, y);
+        b.Size = new Size(width, 28);
+        Controls.Add(b);
+        return b;
     }
 }
 
@@ -960,6 +1231,7 @@ class Osd : Form
     public event EventHandler HotkeysChanged;
     Keys[] current;
     HotkeySettings settings;
+    RoutineSettings routineSettings;
 
     public Osd()
     {
@@ -1012,14 +1284,21 @@ class Osd : Form
         for (int id = ID_UP; id <= ID_OTHER_BOTTOM; id++) UnregisterHotKey(Handle, id);
     }
 
-    // Called from the headset watcher thread after it changed the output.
-    public void OutputSwitched(string name)
+    // Shows a message from a background thread.
+    public void Notify(string text)
     {
         BeginInvoke((MethodInvoker)delegate
         {
             if (Panel != null && Panel.Visible) Panel.Reload();
-            ShowText("소리  " + name, Screen.PrimaryScreen);
+            ShowText(text, Screen.PrimaryScreen);
         });
+    }
+
+    public void OpenRoutineSettings()
+    {
+        if (routineSettings == null || routineSettings.IsDisposed) routineSettings = new RoutineSettings(Notify);
+        routineSettings.Show();
+        routineSettings.Activate();
     }
 
     public void OpenSettings()
@@ -1114,6 +1393,7 @@ class BrightnessPanel : Form
     bool loading;
     DateTime hiddenAt = DateTime.MinValue;
     public event EventHandler SettingsRequested;
+    public event EventHandler RoutineRequested;
 
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, IntPtr pid);
@@ -1324,6 +1604,12 @@ class BrightnessPanel : Form
         link.Location = new Point(14, y + 2);
         link.LinkClicked += delegate { if (SettingsRequested != null) SettingsRequested(this, EventArgs.Empty); };
         Controls.Add(link);
+        LinkLabel routine = new LinkLabel();
+        routine.Text = "시작 루틴 설정";
+        routine.AutoSize = true;
+        routine.Location = new Point(110, y + 2);
+        routine.LinkClicked += delegate { if (RoutineRequested != null) RoutineRequested(this, EventArgs.Empty); };
+        Controls.Add(routine);
         y += 24;
 
         Height = y + 8;
@@ -1553,8 +1839,10 @@ static class Program
             BrightnessPanel panel = new BrightnessPanel();
             osd.Panel = panel;
 
-            new HeadsetWatch(osd.OutputSwitched);
+            new HeadsetWatch(osd.Notify);
+            Routine.RunAtSignIn(osd.Notify);
             panel.SettingsRequested += delegate { osd.OpenSettings(); };
+            panel.RoutineRequested += delegate { osd.OpenRoutineSettings(); };
 
             NotifyIcon tray = new NotifyIcon();
             tray.Icon = MakeIcon();
@@ -1568,6 +1856,7 @@ static class Program
             ContextMenuStrip menu = new ContextMenuStrip();
             menu.Items.Add("밝기 · 소리 출력 열기", null, delegate { panel.Toggle(); });
             menu.Items.Add("단축키 설정...", null, delegate { osd.OpenSettings(); });
+            menu.Items.Add("시작 루틴 설정...", null, delegate { osd.OpenRoutineSettings(); });
             menu.Items.Add("종료", null, delegate { Application.Exit(); });
             tray.ContextMenuStrip = menu;
             tray.MouseClick += delegate(object s, MouseEventArgs e) { if (e.Button == MouseButtons.Left) panel.Toggle(); };
