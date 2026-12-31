@@ -5,9 +5,11 @@
 //   Ctrl+Alt+B or tray icon  : open the panel (brightness sliders, sound output choice)
 //   Ctrl+Alt+S               : switch the default sound output to the next device
 //   Ctrl+Alt+PageUp/PageDown : fit the active window to the top / bottom half of its monitor
+//   Ctrl+Alt+Shift+PageUp/PageDown : same, on the next monitor
 // Command line (no UI, runs once and exits):
 //   WinQuickControls.exe --up | --down | --get | --set <0-100> | --set <a,b,...>
 //   WinQuickControls.exe --audio-list | --audio-next | --audio-set <device id> | --audio-volume [0-100]
+//   WinQuickControls.exe --headset   (is a Corsair HS80 RGB Wireless switched on?)
 using System;
 using System.Collections.Generic;
 using System.Drawing;
@@ -17,6 +19,7 @@ using System.Management;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Forms;
+using Microsoft.Win32.SafeHandles;
 
 class Mon { public IntPtr H; public int Value; public int Min; public int Max; }
 
@@ -139,7 +142,12 @@ static class MonitorNames
     }
 }
 
-class AudioDev { public string Id; public string Name; public bool IsDefault; }
+class AudioDev
+{
+    public string Id; public string Name; public bool IsDefault;
+    public int Form; // Windows EndpointFormFactor: 1 speakers, 3 headphones, 5 headset, 9 monitor audio, ...
+    public bool IsHeadset { get { return Form == 3 || Form == 5; } }
+}
 
 // Lists the active sound output devices and switches the Windows default between them.
 static class Audio
@@ -240,6 +248,7 @@ static class Audio
                 dev.GetId(out a.Id);
                 a.Name = FriendlyName(dev);
                 if (a.Name == null) a.Name = "출력 장치 " + (i + 1);
+                a.Form = FormFactor(dev);
                 a.IsDefault = a.Id == defaultId;
                 list.Add(a);
                 Marshal.ReleaseComObject(dev);
@@ -248,6 +257,24 @@ static class Audio
         }
         finally { Marshal.ReleaseComObject(en); }
         return list;
+    }
+
+    static int FormFactor(IMMDevice dev)
+    {
+        IPropertyStore store;
+        if (dev.OpenPropertyStore(0, out store) != 0 || store == null) return -1;
+        try
+        {
+            PROPERTYKEY key = new PROPERTYKEY();
+            key.fmtid = new Guid("1da5d803-d492-4edd-8c23-e0c0ffee7f0e"); // PKEY_AudioEndpoint_FormFactor
+            key.pid = 0;
+            PROPVARIANT pv;
+            if (store.GetValue(ref key, out pv) != 0) return -1;
+            int form = pv.vt == 19 ? (int)(pv.ptr.ToInt64() & 0xFFFF) : -1; // VT_UI4
+            PropVariantClear(ref pv);
+            return form;
+        }
+        finally { Marshal.ReleaseComObject(store); }
     }
 
     static string FriendlyName(IMMDevice dev)
@@ -356,18 +383,21 @@ static class WindowSnap
     [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
     [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h, int attribute, out RECT r, int size);
 
+    delegate bool MonitorProc(IntPtr monitor, IntPtr dc, IntPtr rect, IntPtr data);
+    [DllImport("user32.dll")] static extern bool EnumDisplayMonitors(IntPtr dc, IntPtr clip, MonitorProc proc, IntPtr data);
+
     // Returns null on success, otherwise a message to show.
-    public static string ToHalf(bool top)
+    public static string ToHalf(bool top, bool otherMonitor)
     {
         // Work in real pixels, so monitors with different scaling are measured correctly.
         IntPtr oldContext = IntPtr.Zero;
         try { oldContext = SetThreadDpiAwarenessContext(new IntPtr(-4)); } // per-monitor v2
         catch (EntryPointNotFoundException) { }
-        try { return Snap(GetForegroundWindow(), top); }
+        try { return Snap(GetForegroundWindow(), top, otherMonitor); }
         finally { if (oldContext != IntPtr.Zero) SetThreadDpiAwarenessContext(oldContext); }
     }
 
-    static string Snap(IntPtr h, bool top)
+    static string Snap(IntPtr h, bool top, bool otherMonitor)
     {
         const int GWL_STYLE = -16, WS_THICKFRAME = 0x00040000, SW_RESTORE = 9;
         if (h == IntPtr.Zero || h == GetShellWindow()) return "맞출 창이 없습니다";
@@ -378,9 +408,18 @@ static class WindowSnap
         if ((GetWindowLong(h, GWL_STYLE) & WS_THICKFRAME) == 0) return "크기를 바꿀 수 없는 창입니다";
 
         // Pick the monitor first: restoring a maximized window can move it to another one.
+        IntPtr monitor = MonitorFromWindow(h, 2);
+        if (otherMonitor)
+        {
+            List<IntPtr> all = new List<IntPtr>();
+            MonitorProc collect = delegate(IntPtr m, IntPtr dc, IntPtr r, IntPtr d) { all.Add(m); return true; };
+            EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, collect, IntPtr.Zero);
+            if (all.Count < 2) return "다른 모니터가 없습니다";
+            monitor = all[(all.IndexOf(monitor) + 1) % all.Count];
+        }
         MONITORINFO mi = new MONITORINFO();
         mi.Size = Marshal.SizeOf(typeof(MONITORINFO));
-        if (!GetMonitorInfo(MonitorFromWindow(h, 2), ref mi)) return "창을 옮기지 못했습니다";
+        if (!GetMonitorInfo(monitor, ref mi)) return "창을 옮기지 못했습니다";
         RECT t = mi.Work;
         int middle = t.Top + (t.Bottom - t.Top) / 2;
         if (top) t.Bottom = middle; else t.Top = middle;
@@ -413,18 +452,19 @@ static class WindowSnap
 // Saved as "name=Control+Alt+Up" lines in hotkeys.txt next to the exe; an empty value means "not used".
 static class Hotkeys
 {
-    public static readonly string[] Names = { "all-up", "all-down", "one-up", "one-down", "panel", "audio", "top-half", "bottom-half" };
+    public static readonly string[] Names = { "all-up", "all-down", "one-up", "one-down", "panel", "audio", "top-half", "bottom-half", "other-top", "other-bottom" };
     public static readonly string[] Titles =
     {
         "모든 모니터 밝게", "모든 모니터 어둡게", "커서가 있는 모니터 밝게", "커서가 있는 모니터 어둡게", "조절 창 열기 / 닫기", "소리 출력 장치 전환",
-        "현재 창을 위 절반에", "현재 창을 아래 절반에"
+        "현재 창을 위 절반에", "현재 창을 아래 절반에", "다른 모니터 위 절반으로", "다른 모니터 아래 절반으로"
     };
     public static readonly Keys[] Defaults =
     {
         Keys.Control | Keys.Alt | Keys.Up, Keys.Control | Keys.Alt | Keys.Down,
         Keys.Control | Keys.Alt | Keys.Shift | Keys.Up, Keys.Control | Keys.Alt | Keys.Shift | Keys.Down,
         Keys.Control | Keys.Alt | Keys.B, Keys.Control | Keys.Alt | Keys.S,
-        Keys.Control | Keys.Alt | Keys.PageUp, Keys.Control | Keys.Alt | Keys.PageDown
+        Keys.Control | Keys.Alt | Keys.PageUp, Keys.Control | Keys.Alt | Keys.PageDown,
+        Keys.Control | Keys.Alt | Keys.Shift | Keys.PageUp, Keys.Control | Keys.Alt | Keys.Shift | Keys.PageDown
     };
 
     static string FilePath { get { return Path.Combine(Program.Dir, "hotkeys.txt"); } }
@@ -680,11 +720,235 @@ class HotkeySettings : Form
     protected override void OnFormClosed(FormClosedEventArgs e) { base.OnFormClosed(e); osd.Register(osd.Current); }
 }
 
+// Asks the USB receiver of a Corsair HS80 RGB Wireless whether the headset itself is switched on.
+// Windows cannot tell: the receiver keeps presenting its sound device while the headset is off.
+// The question is a read of the battery level, which only the headset answers. Message format as
+// documented by the HeadsetControl and OpenLinkHub projects; nothing is ever written to the headset.
+static class Hs80
+{
+    [StructLayout(LayoutKind.Sequential)] struct INTERFACE_DATA { public int Size; public Guid Class; public int Flags; public IntPtr Reserved; }
+    [StructLayout(LayoutKind.Sequential)] struct CAPS
+    {
+        public ushort Usage, UsagePage, InputLength, OutputLength, FeatureLength;
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 27)] public ushort[] Rest;
+    }
+    [DllImport("hid.dll")] static extern void HidD_GetHidGuid(out Guid g);
+    [DllImport("hid.dll")] static extern bool HidD_GetPreparsedData(SafeFileHandle h, out IntPtr data);
+    [DllImport("hid.dll")] static extern bool HidD_FreePreparsedData(IntPtr data);
+    [DllImport("hid.dll")] static extern int HidP_GetCaps(IntPtr data, out CAPS caps);
+    [DllImport("setupapi.dll")] static extern IntPtr SetupDiGetClassDevs(ref Guid g, IntPtr enumerator, IntPtr parent, int flags);
+    [DllImport("setupapi.dll")] static extern bool SetupDiEnumDeviceInterfaces(IntPtr set, IntPtr dev, ref Guid g, int index, ref INTERFACE_DATA data);
+    [DllImport("setupapi.dll", CharSet = CharSet.Unicode)] static extern bool SetupDiGetDeviceInterfaceDetail(IntPtr set, ref INTERFACE_DATA data, IntPtr detail, int size, out int needed, IntPtr dev);
+    [DllImport("setupapi.dll")] static extern bool SetupDiDestroyDeviceInfoList(IntPtr set);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern SafeFileHandle CreateFile(string name, uint access, int share, IntPtr sec, int creation, int flags, IntPtr template);
+    [DllImport("kernel32.dll")] static extern bool CancelIoEx(SafeFileHandle h, IntPtr overlapped);
+
+    public const int NoReceiver = -2, Off = -1;
+    static string path; // the receiver's command channel, looked up again whenever it fails
+
+    // Battery level in percent when the headset is on, otherwise Off or NoReceiver.
+    public static int Battery()
+    {
+        if (path == null) path = FindReceiver();
+        if (path == null) return NoReceiver;
+        SafeFileHandle h = CreateFile(path, 0xC0000000, 3, IntPtr.Zero, 3, 0x40000000 /* OVERLAPPED */, IntPtr.Zero);
+        if (h.IsInvalid) { path = null; return NoReceiver; }
+        try
+        {
+            using (FileStream fs = new FileStream(h, FileAccess.ReadWrite, 1, true))
+            {
+                byte[] ask = new byte[64];
+                ask[0] = 0x02; ask[1] = 0x09; ask[2] = 0x02; ask[3] = 0x0F; // report, to headset, get, battery level
+                byte[] reply = new byte[64];
+                IAsyncResult read = fs.BeginRead(reply, 0, 64, null, null);
+                int result = Off;
+                System.Diagnostics.Stopwatch time = System.Diagnostics.Stopwatch.StartNew();
+                try
+                {
+                    fs.Write(ask, 0, 64);
+                    while (time.ElapsedMilliseconds < 400)
+                    {
+                        if (!read.AsyncWaitHandle.WaitOne(50)) continue;
+                        fs.EndRead(read);
+                        read = null;
+                        if (reply[0] == 0x01 && reply[1] == 0x01 && reply[2] == 0x02) // relayed from the headset
+                        {
+                            if (reply[3] == 0) result = (reply[4] | reply[5] << 8) / 10;
+                            break;
+                        }
+                        read = fs.BeginRead(reply, 0, 64, null, null); // unrelated event; keep waiting
+                    }
+                }
+                finally
+                {
+                    if (read != null)
+                    {
+                        CancelIoEx(h, IntPtr.Zero);
+                        try { fs.EndRead(read); } catch (IOException) { } catch (OperationCanceledException) { }
+                    }
+                }
+                return result;
+            }
+        }
+        catch (IOException) { path = null; return NoReceiver; }
+    }
+
+    static string FindReceiver()
+    {
+        Guid g;
+        HidD_GetHidGuid(out g);
+        IntPtr set = SetupDiGetClassDevs(ref g, IntPtr.Zero, IntPtr.Zero, 0x12); // present device interfaces
+        if (set == new IntPtr(-1)) return null;
+        try
+        {
+            INTERFACE_DATA data = new INTERFACE_DATA();
+            data.Size = Marshal.SizeOf(typeof(INTERFACE_DATA));
+            for (int i = 0; SetupDiEnumDeviceInterfaces(set, IntPtr.Zero, ref g, i, ref data); i++)
+            {
+                int size, ignored;
+                SetupDiGetDeviceInterfaceDetail(set, ref data, IntPtr.Zero, 0, out size, IntPtr.Zero);
+                if (size <= 0) continue;
+                string p = null;
+                IntPtr buffer = Marshal.AllocHGlobal(size);
+                try
+                {
+                    Marshal.WriteInt32(buffer, IntPtr.Size == 8 ? 8 : 6);
+                    if (SetupDiGetDeviceInterfaceDetail(set, ref data, buffer, size, out ignored, IntPtr.Zero))
+                        p = Marshal.PtrToStringUni(new IntPtr(buffer.ToInt64() + 4));
+                }
+                finally { Marshal.FreeHGlobal(buffer); }
+                if (p == null || p.IndexOf("vid_1b1c&pid_0a73", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                using (SafeFileHandle h = CreateFile(p, 0, 3, IntPtr.Zero, 3, 0, IntPtr.Zero))
+                {
+                    IntPtr parsed;
+                    if (h.IsInvalid || !HidD_GetPreparsedData(h, out parsed)) continue;
+                    CAPS caps;
+                    HidP_GetCaps(parsed, out caps);
+                    HidD_FreePreparsedData(parsed);
+                    if (caps.UsagePage == 0xFF42 && caps.InputLength == 64 && caps.OutputLength == 64) return p;
+                }
+            }
+        }
+        finally { SetupDiDestroyDeviceInfoList(set); }
+        return null;
+    }
+}
+
+// Switches the sound output to a headset when it comes on and back when it goes off. Headsets whose
+// sound device appears and disappears are followed through Windows, the HS80 through its receiver.
+class HeadsetWatch
+{
+    const int POLL_MS = 3000;
+    readonly Action<string> switched;
+    readonly Dictionary<string, bool> known = new Dictionary<string, bool>(); // device id -> was on
+    string lastOther; // the output used before the headset took over
+    int misses;
+
+    public HeadsetWatch(Action<string> onSwitched)
+    {
+        switched = onSwitched;
+        Thread t = new Thread(Run);
+        t.IsBackground = true;
+        t.Start();
+    }
+
+    static string SettingPath { get { return Path.Combine(Program.Dir, "no-headset-switch"); } }
+
+    // On unless the marker file exists.
+    public static bool Enabled
+    {
+        get { return !File.Exists(SettingPath); }
+        set { if (value) File.Delete(SettingPath); else File.WriteAllText(SettingPath, ""); }
+    }
+
+    void Run()
+    {
+        string lastError = null;
+        while (true)
+        {
+            try
+            {
+                if (Enabled) Check(); else known.Clear();
+                lastError = null;
+            }
+            catch (Exception ex)
+            {
+                if (ex.Message != lastError) Program.Log("headset check failed: " + ex.Message);
+                lastError = ex.Message;
+            }
+            Thread.Sleep(POLL_MS);
+        }
+    }
+
+    void Check()
+    {
+        List<AudioDev> list = Audio.List();
+        AudioDev current = list.Find(delegate(AudioDev a) { return a.IsDefault; });
+        if (current != null && !current.IsHeadset) lastOther = current.Id;
+
+        Dictionary<string, bool> now = new Dictionary<string, bool>();
+        foreach (string id in known.Keys) now[id] = false; // gone unless listed below
+        AudioDev arrived = null;
+        foreach (AudioDev dev in list)
+        {
+            if (!dev.IsHeadset) continue;
+            bool before, on = true, asked = false;
+            bool seen = known.TryGetValue(dev.Id, out before);
+            if (dev.Name.IndexOf("HS80", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                int battery = Hs80.Battery();
+                if (battery != Hs80.NoReceiver)
+                {
+                    asked = true;
+                    on = battery >= 0;
+                    // One lost answer is not a switched-off headset.
+                    misses = on ? 0 : misses + 1;
+                    if (!on && seen && before && misses < 2) on = true;
+                }
+            }
+            // First look: leave an ordinary headset as the user had it, but line up one that can be asked.
+            if (!seen) before = asked ? !on : on;
+            now[dev.Id] = on;
+            if (on && !before) arrived = dev;
+            else if (!on && before) Left(dev.Id, dev.Name, list, current);
+        }
+        foreach (KeyValuePair<string, bool> kv in known)
+            if (kv.Value && !list.Exists(delegate(AudioDev a) { return a.Id == kv.Key; })) Left(kv.Key, "headset", list, current);
+
+        known.Clear();
+        foreach (KeyValuePair<string, bool> kv in now) known[kv.Key] = kv.Value;
+
+        if (arrived != null)
+        {
+            Program.Log("headset on: " + arrived.Name);
+            if (!arrived.IsDefault) Switch(arrived);
+        }
+    }
+
+    void Left(string id, string name, List<AudioDev> list, AudioDev current)
+    {
+        Program.Log("headset off: " + name);
+        // If something else is in use already (the user's choice), leave it.
+        if (current != null && current.Id != id) return;
+        AudioDev target = list.Find(delegate(AudioDev a) { return a.Id == lastOther; });
+        if (target == null) target = list.Find(delegate(AudioDev a) { return a.Form == 1; });
+        if (target == null) target = list.Find(delegate(AudioDev a) { return !a.IsHeadset; });
+        if (target != null) Switch(target);
+    }
+
+    void Switch(AudioDev dev)
+    {
+        bool ok = Audio.SetDefault(dev.Id);
+        Program.Log((ok ? "sound output -> " : "could not switch to ") + dev.Name);
+        if (ok) switched(dev.Name);
+    }
+}
+
 // Small on-screen readout shown after a hotkey; also owns the global hotkeys.
 class Osd : Form
 {
     const int WM_HOTKEY = 0x0312;
-    const int ID_UP = 1, ID_DOWN = 2, ID_ONE_UP = 3, ID_ONE_DOWN = 4, ID_PANEL = 5, ID_AUDIO = 6, ID_TOP = 7, ID_BOTTOM = 8;
+    const int ID_UP = 1, ID_DOWN = 2, ID_ONE_UP = 3, ID_ONE_DOWN = 4, ID_PANEL = 5, ID_AUDIO = 6, ID_TOP = 7, ID_BOTTOM = 8, ID_OTHER_TOP = 9, ID_OTHER_BOTTOM = 10;
     const int STEP = 10;
 
     [DllImport("user32.dll", SetLastError = true)] static extern bool RegisterHotKey(IntPtr hWnd, int id, uint mods, uint vk);
@@ -745,7 +1009,17 @@ class Osd : Form
 
     public void Unregister()
     {
-        for (int id = ID_UP; id <= ID_BOTTOM; id++) UnregisterHotKey(Handle, id);
+        for (int id = ID_UP; id <= ID_OTHER_BOTTOM; id++) UnregisterHotKey(Handle, id);
+    }
+
+    // Called from the headset watcher thread after it changed the output.
+    public void OutputSwitched(string name)
+    {
+        BeginInvoke((MethodInvoker)delegate
+        {
+            if (Panel != null && Panel.Visible) Panel.Reload();
+            ShowText("소리  " + name, Screen.PrimaryScreen);
+        });
     }
 
     public void OpenSettings()
@@ -787,9 +1061,9 @@ class Osd : Form
                 if (Panel != null && Panel.Visible) Panel.Reload();
                 ShowText(text, Screen.FromPoint(Cursor.Position));
             }
-            else if (id == ID_TOP || id == ID_BOTTOM)
+            else if (id >= ID_TOP && id <= ID_OTHER_BOTTOM)
             {
-                string problem = WindowSnap.ToHalf(id == ID_TOP);
+                string problem = WindowSnap.ToHalf(id == ID_TOP || id == ID_OTHER_TOP, id >= ID_OTHER_TOP);
                 if (problem != null) ShowText(problem, Screen.FromPoint(Cursor.Position));
             }
             else
@@ -1019,6 +1293,18 @@ class BrightnessPanel : Form
                 y += 26;
             }
 
+            if (outputs.Exists(delegate(AudioDev a) { return a.IsHeadset; }))
+            {
+                CheckBox auto = new CheckBox();
+                auto.Text = "헤드셋을 켜고 끌 때 자동 전환";
+                auto.Location = new Point(16, y);
+                auto.Size = new Size(310, 24);
+                auto.Checked = HeadsetWatch.Enabled;
+                auto.CheckedChanged += delegate { try { HeadsetWatch.Enabled = auto.Checked; } catch { } };
+                Controls.Add(auto);
+                y += 26;
+            }
+
             int volume = -1;
             try { volume = Audio.GetVolume(); } catch { }
             if (volume >= 0)
@@ -1156,7 +1442,7 @@ static class Program
 {
     internal static string Dir { get { return Path.GetDirectoryName(Application.ExecutablePath); } }
 
-    static void Log(string message)
+    internal static void Log(string message)
     {
         try
         {
@@ -1211,6 +1497,12 @@ static class Program
         if (args.Length > 0)
         {
             List<Mon> r;
+            if (args[0] == "--headset")
+            {
+                int b = Hs80.Battery();
+                File.WriteAllText(Path.Combine(Dir, "last.txt"), b == Hs80.NoReceiver ? "no receiver" : b == Hs80.Off ? "off" : "on " + b + "%");
+                return 0;
+            }
             if (args[0].StartsWith("--audio"))
             {
                 // --audio-list | --audio-next | --audio-set <device id> | --audio-volume [0-100]
@@ -1261,6 +1553,7 @@ static class Program
             BrightnessPanel panel = new BrightnessPanel();
             osd.Panel = panel;
 
+            new HeadsetWatch(osd.OutputSwitched);
             panel.SettingsRequested += delegate { osd.OpenSettings(); };
 
             NotifyIcon tray = new NotifyIcon();
